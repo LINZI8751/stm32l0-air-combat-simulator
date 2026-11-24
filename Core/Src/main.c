@@ -11,8 +11,9 @@
   * - 修復 2: 遊戲進行中保留棋盤格背景（修改 LCD_Render_Grid 不清空為全黑）。
   * - 修復 3: Game Over 狀態加入畫面提示，顯示 "GAME OVER"。
   *
-  * [待開發版本]
-  * v2.0 (預計實作: 七段顯示器存活計分、蜂鳴器遊戲音效)
+  * v2.0 (加入周邊硬體功能)
+  * - 實作: 七段顯示器存活計分 (使用 TIM6 中斷掃描)。
+  * - 實作: 蜂鳴器遊戲音效 (使用 TIM21_CH1 PWM)。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -46,6 +47,9 @@
 /* Private variables ---------------------------------------------------------*/
  SPI_HandleTypeDef hspi1;
 
+TIM_HandleTypeDef htim6;
+TIM_HandleTypeDef htim21;
+
 /* USER CODE BEGIN PV */
 
 /* --- 遊戲狀態定義 --- */
@@ -68,9 +72,16 @@ bool seg_blink_on = true;        // Game Over 閃爍開關
 /* Timer 中斷產生的時間旗標 */
 volatile bool flag_500ms = false;
 volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
+volatile uint32_t ms_tick = 0; // 供遊戲計時用的 1ms 計數器
 
+uint32_t buzzer_stop_time = 0; // 控制音效長度 (移到全域變數區)
 /* 定義棋盤格背景深色 */
 #define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
+
+/* --- 七段顯示器相關變數 --- */
+const uint8_t seg7_table[] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x00 }; // 0~9, 全暗(10)
+uint8_t seg7_data[4] = { 0 };       // 存放要顯示的四個數字
+uint8_t dot_matrix_data[8] = { 0 }; // 點矩陣資料 (本次不用，填 0 關閉)
 
 /* USER CODE END PV */
 
@@ -78,6 +89,8 @@ volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_SPI1_Init(void);
+static void MX_TIM6_Init(void);
+static void MX_TIM21_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -220,12 +233,30 @@ void Update_Bullets(void) {
     }
 }
 
+/* 蜂鳴器控制函式 */
+// freq: 頻率(Hz), 傳入 0 代表關閉聲音
+void Buzzer_Play(uint32_t freq) {
+    if (freq == 0) {
+        __HAL_TIM_SET_COMPARE(&htim21, TIM_CHANNEL_1, 0); // 關閉 PWM
+    } else {
+        // 時脈為 32MHz，PSC 為 31，計數頻率為 1MHz (1000000)
+        uint32_t arr_val = (1000000 / freq) - 1;
+        __HAL_TIM_SET_AUTORELOAD(&htim21, arr_val);       // 設定音調
+        __HAL_TIM_SET_COMPARE(&htim21, TIM_CHANNEL_1, (arr_val + 1) / 2); // 50% 音量
+    }
+}
+
 /* 碰撞檢查 */
 void Check_Collision(void) {
     if (bullet_grid[0][player_y] == 1) {
         game_state = STATE_GAMEOVER;
         Draw_GameOver_Screen(); // 顯示遊戲結束文字
-        // TODO: (v2.0) 加入蜂鳴器失敗音效
+
+        Buzzer_Play(300); // 播放低頻失敗音效
+
+        // 取得 main() 裡的 buzzer_stop_time 的存取權，設定1秒後關閉
+        extern uint32_t buzzer_stop_time;
+        buzzer_stop_time = ms_tick + 1000;
     }
 }
 
@@ -279,7 +310,6 @@ void Handle_Buttons(void) {
             player_y--;
             LCD_Draw_Player(0, player_y);
             Check_Collision();
-            // TODO: (v2.0) 加入蜂鳴器移動音效
         }
         while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET);
     }
@@ -295,6 +325,67 @@ void Handle_Buttons(void) {
             Check_Collision();
         }
         while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET);
+    }
+}
+
+/* 七段顯示器更新數值函式 (支援前綴 0 遮沒) */
+void Update_Score_Display(uint16_t score) {
+    if (game_state == STATE_GAMEOVER && !seg_blink_on) {
+        // 遊戲結束閃爍時，關閉所有數字
+        seg7_data[0] = 10; seg7_data[1] = 10; seg7_data[2] = 10; seg7_data[3] = 10;
+        return;
+    }
+
+    uint8_t thousands = score / 1000;
+    uint8_t hundreds = (score / 100) % 10;
+    uint8_t tens = (score / 10) % 10;
+    uint8_t units = score % 10;
+
+    // 前綴 0 遮沒 (不顯示前面的 0)
+    seg7_data[0] = (score >= 1000) ? thousands : 10;
+    seg7_data[1] = (score >= 100)  ? hundreds  : 10;
+    seg7_data[2] = (score >= 10)   ? tens      : 10;
+    seg7_data[3] = units; // 個位數永遠顯示
+}
+
+/* 七段與點矩陣硬體掃描函式 (來自 Lab02) */
+void Display_Output(void) {
+    static uint8_t scan_cnt = 0;
+
+    // Turn Off All Display Output
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7|
+                             GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11, GPIO_PIN_RESET);
+
+    // Change 74HC138 Decoder Output Scan Line
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0, (scan_cnt & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_1, (scan_cnt & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_2, (scan_cnt & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, (scan_cnt & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+
+    // Turn on Display Output
+    if(scan_cnt < 8) { // 點矩陣 (關閉)
+        // 保持全暗
+    } else {           // 七段顯示器
+        uint8_t current_seg = seg7_table[seg7_data[scan_cnt - 8]];
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4, current_seg & 0x01 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5, current_seg & 0x02 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6, current_seg & 0x04 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, current_seg & 0x08 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, current_seg & 0x10 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9, current_seg & 0x20 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, current_seg & 0x40 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, current_seg & 0x80 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    }
+
+    scan_cnt ++;
+    if(scan_cnt >= 12) scan_cnt = 0;
+}
+
+/* TIM6 中斷回呼函式 (每 1ms 觸發) */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM6) {
+        Display_Output(); // 負責刷新七段顯示器
+        ms_tick++;        // 遊戲計時器遞增
     }
 }
 /* USER CODE END 0 */
@@ -328,6 +419,8 @@ int main(void)
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
   MX_SPI1_Init();
+  MX_TIM6_Init();
+  MX_TIM21_Init();
   /* USER CODE BEGIN 2 */
 
     /* 初始化螢幕 */
@@ -338,7 +431,12 @@ int main(void)
     Draw_Ready_Screen();
     game_state = STATE_READY;
 
-    uint32_t tick_last_500ms = HAL_GetTick();
+    // 啟動蜂鳴器 PWM 與 TIM6 中斷
+    HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
+    Buzzer_Play(0); // 初始靜音
+    HAL_TIM_Base_Start_IT(&htim6);
+
+    uint32_t tick_last_500ms = ms_tick;
 
   /* USER CODE END 2 */
 
@@ -346,42 +444,91 @@ int main(void)
   /* USER CODE BEGIN WHILE */
     while (1)
     {
-        Handle_Buttons();
+    	/* --- 音效關閉控制 --- */
+    	        if (buzzer_stop_time > 0 && ms_tick >= buzzer_stop_time) {
+    	            Buzzer_Play(0);
+    	            buzzer_stop_time = 0;
+    	        }
 
-        if (HAL_GetTick() - tick_last_500ms >= 500) {
-            tick_last_500ms = HAL_GetTick();
+    	        /* --- 遊戲主邏輯 --- */
+    	        if (ms_tick - tick_last_500ms >= 500) {
+    	            tick_last_500ms = ms_tick;
 
-            if (game_state == STATE_PLAYING) {
-                tick_500ms_count++;
+    	            if (game_state == STATE_PLAYING) {
+    	                tick_500ms_count++;
 
-                // 子彈推進
-                Update_Bullets();
+    	                Update_Bullets();
 
-                // 計分
-                if (tick_500ms_count % 2 == 0) {
-                    if (survival_score < 9999) survival_score++;
-                }
+    	                // 計分
+    	                if (tick_500ms_count % 2 == 0) {
+    	                    if (survival_score < 9999) survival_score++;
+    	                }
 
-                // 生成新子彈
-                if (tick_500ms_count % 3 == 0) {
-                    Spawn_Bullet_Wave();
-                }
+    	                if (tick_500ms_count % 3 == 0) {
+    	                    Spawn_Bullet_Wave();
+    	                }
 
-                if (tick_500ms_count >= 6) {
-                    tick_500ms_count = 0;
-                }
+    	                if (tick_500ms_count >= 6) {
+    	                    tick_500ms_count = 0;
+    	                }
 
-                // 畫面更新與碰撞
-                LCD_Render_Grid();
-                Check_Collision();
+    	                LCD_Render_Grid();
+    	                Check_Collision();
 
-            } else if (game_state == STATE_GAMEOVER) {
-                seg_blink_on = !seg_blink_on;
-            }
-        }
+    	            } else if (game_state == STATE_GAMEOVER) {
+    	                seg_blink_on = !seg_blink_on; // 切換閃爍狀態
+    	            }
+    	        }
 
-        // TODO: (v2.0) 根據 survival_score 與 seg_blink_on 更新七段顯示器
-        // TODO: (v2.0) 根據 game_state 與 PWM 更新蜂鳴器
+    	        // 即時更新七段顯示器數值
+    	        Update_Score_Display(survival_score);
+
+    	        /* --- 按鍵控制 (加入音效) --- */
+    	        static uint32_t last_btn_time = 0;
+    	        if (ms_tick - last_btn_time > 200) { // 防彈跳
+    	            if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET) {
+    	                last_btn_time = ms_tick;
+    	                if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
+    	                    srand(ms_tick);
+    	                    Game_Reset();
+    	                    Buzzer_Play(0); // 關閉 Game Over 聲音
+    	                    game_state = STATE_PLAYING;
+    	                } else if (game_state == STATE_PLAYING) {
+    	                    game_state = STATE_PAUSED;
+    	                } else if (game_state == STATE_PAUSED) {
+    	                    game_state = STATE_PLAYING;
+    	                }
+    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET);
+    	            }
+
+    	            if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET) {
+    	                last_btn_time = ms_tick;
+    	                if (player_y > 0) {
+    	                    LCD_Draw_Cell_Background(0, player_y);
+    	                    player_y--;
+    	                    LCD_Draw_Player(0, player_y);
+    	                    Check_Collision();
+
+    	                    Buzzer_Play(1000); // 向上移動發出 1kHz 短音
+    	                    buzzer_stop_time = ms_tick + 50; // 響 50ms
+    	                }
+    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET);
+    	            }
+
+    	            if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET) {
+    	                last_btn_time = ms_tick;
+    	                if (player_y < 4) {
+    	                    LCD_Draw_Cell_Background(0, player_y);
+    	                    player_y++;
+    	                    LCD_Draw_Player(0, player_y);
+    	                    Check_Collision();
+
+    	                    Buzzer_Play(800); // 向下移動發出 800Hz 短音
+    	                    buzzer_stop_time = ms_tick + 50; // 響 50ms
+    	                }
+    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET);
+    	            }
+    	        }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -471,6 +618,93 @@ static void MX_SPI1_Init(void)
 }
 
 /**
+  * @brief TIM6 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM6_Init(void)
+{
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
+  htim6.Instance = TIM6;
+  htim6.Init.Prescaler = 32-1;
+  htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim6.Init.Period = 1000-1;
+  htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim6) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim6, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
+
+}
+
+/**
+  * @brief TIM21 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM21_Init(void)
+{
+
+  /* USER CODE BEGIN TIM21_Init 0 */
+
+  /* USER CODE END TIM21_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM21_Init 1 */
+
+  /* USER CODE END TIM21_Init 1 */
+  htim21.Instance = TIM21;
+  htim21.Init.Prescaler = 32-1;
+  htim21.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim21.Init.Period = 65535;
+  htim21.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim21.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_PWM_Init(&htim21) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim21, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim21, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM21_Init 2 */
+
+  /* USER CODE END TIM21_Init 2 */
+  HAL_TIM_MspPostInit(&htim21);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -480,11 +714,28 @@ static void MX_GPIO_Init(void)
   GPIO_InitTypeDef GPIO_InitStruct = {0};
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOC, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7
+                          |GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOB, TFT_RST_Pin|TFT_CS_Pin|TFT_DC_Pin, GPIO_PIN_RESET);
+
+  /*Configure GPIO pins : PC0 PC1 PC2 PC3
+                           PC4 PC5 PC6 PC7
+                           PC8 PC9 PC10 PC11 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2|GPIO_PIN_3
+                          |GPIO_PIN_4|GPIO_PIN_5|GPIO_PIN_6|GPIO_PIN_7
+                          |GPIO_PIN_8|GPIO_PIN_9|GPIO_PIN_10|GPIO_PIN_11;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pins : TFT_RST_Pin TFT_CS_Pin TFT_DC_Pin */
   GPIO_InitStruct.Pin = TFT_RST_Pin|TFT_CS_Pin|TFT_DC_Pin;
