@@ -14,6 +14,9 @@
   * v2.0 (加入周邊硬體功能)
   * - 實作: 七段顯示器存活計分 (使用 TIM6 中斷掃描)。
   * - 實作: 蜂鳴器遊戲音效 (使用 TIM21_CH1 PWM)。
+  *
+  * v2.1 (操作手感優化)
+  * - 修復: 按鍵防彈跳改為「非阻塞式邊緣觸發」，解決按住方向鍵時子彈會停止移動的 Bug。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -281,50 +284,74 @@ void LCD_Render_Grid(void) {
     }
 }
 
-/* 按鍵處理函式 */
+/* 按鍵處理函式 (v2.1 非阻塞式防彈跳) */
 void Handle_Buttons(void) {
     static uint32_t last_btn_time = 0;
-    if (HAL_GetTick() - last_btn_time < 200) return; // 防彈跳
 
-    // SW1 (開始/暫停/重置)
-    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET) {
-        last_btn_time = HAL_GetTick();
-        if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
-            srand(HAL_GetTick()); // 隨機種子
-            Game_Reset();
-            game_state = STATE_PLAYING;
-        } else if (game_state == STATE_PLAYING) {
-            game_state = STATE_PAUSED;
-        } else if (game_state == STATE_PAUSED) {
-            game_state = STATE_PLAYING;
-        }
-        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET);
-    }
+    // 定義按鍵的上一狀態，用來偵測「邊緣觸發 (Edge Trigger)」
+    static GPIO_PinState last_sw1_state = GPIO_PIN_SET;
+    static GPIO_PinState last_sw2_state = GPIO_PIN_SET;
+    static GPIO_PinState last_sw3_state = GPIO_PIN_SET;
 
-    // SW2 (向上移動 y-1)
-    if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET) {
-        last_btn_time = HAL_GetTick();
-        if (player_y > 0) {
-            // 擦除原位置，畫回棋盤底色
-            LCD_Draw_Cell_Background(0, player_y);
-            player_y--;
-            LCD_Draw_Player(0, player_y);
-            Check_Collision();
-        }
-        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET);
-    }
+    // 讀取當前按鍵狀態
+    GPIO_PinState curr_sw1_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3);
+    GPIO_PinState curr_sw2_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4);
+    GPIO_PinState curr_sw3_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6);
 
-    // SW3 (向下移動 y+1)
-    if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET) {
-        last_btn_time = HAL_GetTick();
-        if (player_y < 4) {
-            // 擦除原位置，畫回棋盤底色
-            LCD_Draw_Cell_Background(0, player_y);
-            player_y++;
-            LCD_Draw_Player(0, player_y);
-            Check_Collision();
+    // 每 50ms 檢查一次按鍵狀態 (非阻塞式防彈跳)
+    if (ms_tick - last_btn_time > 50) {
+
+        /* === 處理 SW1 (開始/暫停/重置) === */
+        if (last_sw1_state == GPIO_PIN_SET && curr_sw1_state == GPIO_PIN_RESET) {
+            if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
+                srand(ms_tick);
+                Game_Reset();
+                Buzzer_Play(0); // 關閉 Game Over 聲音
+                game_state = STATE_PLAYING;
+            } else if (game_state == STATE_PLAYING) {
+                game_state = STATE_PAUSED;
+            } else if (game_state == STATE_PAUSED) {
+                game_state = STATE_PLAYING;
+            }
         }
-        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET);
+        last_sw1_state = curr_sw1_state;
+
+        /* === 處理 SW2 (向上移動 y-1) === */
+        if (game_state == STATE_PLAYING) {
+            if (last_sw2_state == GPIO_PIN_SET && curr_sw2_state == GPIO_PIN_RESET) {
+                if (player_y > 0) {
+                    LCD_Draw_Cell_Background(0, player_y);
+                    player_y--;
+                    LCD_Draw_Player(0, player_y);
+                    Check_Collision();
+
+                    Buzzer_Play(1000);
+                    extern uint32_t buzzer_stop_time;
+                    buzzer_stop_time = ms_tick + 50;
+                }
+            }
+        }
+        last_sw2_state = curr_sw2_state;
+
+        /* === 處理 SW3 (向下移動 y+1) === */
+        if (game_state == STATE_PLAYING) {
+            if (last_sw3_state == GPIO_PIN_SET && curr_sw3_state == GPIO_PIN_RESET) {
+                if (player_y < 4) {
+                    LCD_Draw_Cell_Background(0, player_y);
+                    player_y++;
+                    LCD_Draw_Player(0, player_y);
+                    Check_Collision();
+
+                    Buzzer_Play(800);
+                    extern uint32_t buzzer_stop_time;
+                    buzzer_stop_time = ms_tick + 50;
+                }
+            }
+        }
+        last_sw3_state = curr_sw3_state;
+
+        // 更新檢查時間
+        last_btn_time = ms_tick;
     }
 }
 
@@ -483,52 +510,8 @@ int main(void)
     	        // 即時更新七段顯示器數值
     	        Update_Score_Display(survival_score);
 
-    	        /* --- 按鍵控制 (加入音效) --- */
-    	        static uint32_t last_btn_time = 0;
-    	        if (ms_tick - last_btn_time > 200) { // 防彈跳
-    	            if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET) {
-    	                last_btn_time = ms_tick;
-    	                if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
-    	                    srand(ms_tick);
-    	                    Game_Reset();
-    	                    Buzzer_Play(0); // 關閉 Game Over 聲音
-    	                    game_state = STATE_PLAYING;
-    	                } else if (game_state == STATE_PLAYING) {
-    	                    game_state = STATE_PAUSED;
-    	                } else if (game_state == STATE_PAUSED) {
-    	                    game_state = STATE_PLAYING;
-    	                }
-    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET);
-    	            }
-
-    	            if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET) {
-    	                last_btn_time = ms_tick;
-    	                if (player_y > 0) {
-    	                    LCD_Draw_Cell_Background(0, player_y);
-    	                    player_y--;
-    	                    LCD_Draw_Player(0, player_y);
-    	                    Check_Collision();
-
-    	                    Buzzer_Play(1000); // 向上移動發出 1kHz 短音
-    	                    buzzer_stop_time = ms_tick + 50; // 響 50ms
-    	                }
-    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET);
-    	            }
-
-    	            if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET) {
-    	                last_btn_time = ms_tick;
-    	                if (player_y < 4) {
-    	                    LCD_Draw_Cell_Background(0, player_y);
-    	                    player_y++;
-    	                    LCD_Draw_Player(0, player_y);
-    	                    Check_Collision();
-
-    	                    Buzzer_Play(800); // 向下移動發出 800Hz 短音
-    	                    buzzer_stop_time = ms_tick + 50; // 響 50ms
-    	                }
-    	                while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET);
-    	            }
-    	        }
+    	        /* --- 按鍵控制 --- */
+    	        Handle_Buttons();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
