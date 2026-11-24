@@ -1,0 +1,20 @@
+# 編譯輸出資料夾
+Debug/
+Release/
+
+# 編譯過程產生的中間檔與燒錄檔
+*.o
+*.d
+*.su
+*.cyclo
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+*.srec
+
+# STM32CubeMX / CubeIDE 本機快取與暫存設定
+.mxproject
+*.launch
+.metadata/
