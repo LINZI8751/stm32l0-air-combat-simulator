@@ -77,7 +77,6 @@ volatile bool flag_500ms = false;
 volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
 volatile uint32_t ms_tick = 0; // 供遊戲計時用的 1ms 計數器
 
-uint32_t buzzer_stop_time = 0; // 控制音效長度 (移到全域變數區)
 /* 定義棋盤格背景深色 */
 #define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
 
@@ -85,6 +84,62 @@ uint32_t buzzer_stop_time = 0; // 控制音效長度 (移到全域變數區)
 const uint8_t seg7_table[] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x00 }; // 0~9, 全暗(10)
 uint8_t seg7_data[4] = { 0 };       // 存放要顯示的四個數字
 uint8_t dot_matrix_data[8] = { 0 }; // 點矩陣資料 (本次不用，填 0 關閉)
+
+/* --- 音符頻率定義 (Hz) --- */
+#define NOTE_REST 0
+#define NOTE_E4   330
+#define NOTE_F4   349
+#define NOTE_G4   392
+#define NOTE_GS4  415  // Ab4
+#define NOTE_A4   440
+#define NOTE_AS4  466  // Bb4
+#define NOTE_B4   494
+#define NOTE_C5   523
+#define NOTE_E5   659
+#define NOTE_G5   784
+#define NOTE_C6   1047
+
+/* --- 音效系統結構與編號 --- */
+typedef struct {
+    uint16_t freq;      // 頻率 (Hz)，0 代表休止符
+    uint16_t duration;  // 持續時間 (ms)
+} Note_t;
+
+typedef enum {
+    SFX_NONE = 0,
+    SFX_BOOT,       // 開機音效
+    SFX_GAMEOVER,   // Super Mario Game Over 音效
+    SFX_MOVE_UP,    // 戰機上移音效
+    SFX_MOVE_DOWN   // 戰機下移音效
+} SoundID_t;
+
+/* 1. 開機音效：8-bit 街機上行琶音 (總長約 450ms) */
+const Note_t MELODY_BOOT[] = {
+    {NOTE_C5, 80}, {NOTE_REST, 15},
+    {NOTE_E5, 80}, {NOTE_REST, 15},
+    {NOTE_G5, 80}, {NOTE_REST, 15},
+    {NOTE_C6, 180}
+};
+
+/* 2. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
+const Note_t MELODY_GAMEOVER[] = {
+    {NOTE_C5,  150}, {NOTE_REST, 30},
+    {NOTE_G4,  150}, {NOTE_REST, 30},
+    {NOTE_E4,  200}, {NOTE_REST, 20},
+    {NOTE_A4,  130}, {NOTE_B4,  130}, {NOTE_A4,  130},
+    {NOTE_GS4, 140}, {NOTE_AS4, 140}, {NOTE_GS4, 140},
+    {NOTE_G4,  120}, {NOTE_F4,  120}, {NOTE_G4,  450}
+};
+
+/* 3. 戰機上下移動短音效 (50ms) */
+const Note_t MELODY_MOVE_UP[]   = { {1000, 50} };
+const Note_t MELODY_MOVE_DOWN[] = { {800,  50} };
+
+/* 音效播放器狀態變數 */
+const Note_t *current_melody = NULL;
+uint8_t  melody_len    = 0;
+uint8_t  note_idx      = 0;
+uint32_t note_end_time = 0;
 
 /* USER CODE END PV */
 
@@ -95,7 +150,10 @@ static void MX_SPI1_Init(void);
 static void MX_TIM6_Init(void);
 static void MX_TIM21_Init(void);
 /* USER CODE BEGIN PFP */
-
+void Display_Output(void);
+void Buzzer_Play(uint32_t freq);
+void Sound_Play(SoundID_t sfx_id);
+void Sound_Update(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -249,17 +307,64 @@ void Buzzer_Play(uint32_t freq) {
     }
 }
 
+/* --- 新增：啟動指定音效副程式 --- */
+void Sound_Play(SoundID_t sfx_id) {
+    switch (sfx_id) {
+        case SFX_BOOT:
+            current_melody = MELODY_BOOT;
+            melody_len = sizeof(MELODY_BOOT) / sizeof(Note_t);
+            break;
+        case SFX_GAMEOVER:
+            current_melody = MELODY_GAMEOVER;
+            melody_len = sizeof(MELODY_GAMEOVER) / sizeof(Note_t);
+            break;
+        case SFX_MOVE_UP:
+            current_melody = MELODY_MOVE_UP;
+            melody_len = sizeof(MELODY_MOVE_UP) / sizeof(Note_t);
+            break;
+        case SFX_MOVE_DOWN:
+            current_melody = MELODY_MOVE_DOWN;
+            melody_len = sizeof(MELODY_MOVE_DOWN) / sizeof(Note_t);
+            break;
+        case SFX_NONE:
+        default:
+            current_melody = NULL;
+            melody_len = 0;
+            Buzzer_Play(0);
+            return;
+    }
+
+    // 立即播放第 1 個音符並設定結束時間點
+    note_idx = 0;
+    Buzzer_Play(current_melody[0].freq);
+    note_end_time = ms_tick + current_melody[0].duration;
+}
+
+/* --- 新增：非阻塞式音效推進副程式 (放於主迴圈) --- */
+void Sound_Update(void) {
+    if (current_melody == NULL) return;
+
+    if (ms_tick >= note_end_time) {
+        note_idx++;
+        if (note_idx < melody_len) {
+            // 切換至下一個音符
+            Buzzer_Play(current_melody[note_idx].freq);
+            note_end_time = ms_tick + current_melody[note_idx].duration;
+        } else {
+            // 整首旋律播放完畢，自動靜音
+            current_melody = NULL;
+            Buzzer_Play(0);
+        }
+    }
+}
+
 /* 碰撞檢查 */
 void Check_Collision(void) {
     if (bullet_grid[0][player_y] == 1) {
         game_state = STATE_GAMEOVER;
         Draw_GameOver_Screen(); // 顯示遊戲結束文字
 
-        Buzzer_Play(300); // 播放低頻失敗音效
-
-        // 取得 main() 裡的 buzzer_stop_time 的存取權，設定1秒後關閉
-        extern uint32_t buzzer_stop_time;
-        buzzer_stop_time = ms_tick + 1000;
+        Sound_Play(SFX_GAMEOVER); // 播放新 Game Over 旋律
     }
 }
 
@@ -306,7 +411,7 @@ void Handle_Buttons(void) {
             if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
                 srand(ms_tick);
                 Game_Reset();
-                Buzzer_Play(0); // 關閉 Game Over 聲音
+                Sound_Play(SFX_NONE);
                 game_state = STATE_PLAYING;
             } else if (game_state == STATE_PLAYING) {
                 game_state = STATE_PAUSED;
@@ -325,9 +430,7 @@ void Handle_Buttons(void) {
                     LCD_Draw_Player(0, player_y);
                     Check_Collision();
 
-                    Buzzer_Play(1000);
-                    extern uint32_t buzzer_stop_time;
-                    buzzer_stop_time = ms_tick + 50;
+                    Sound_Play(SFX_MOVE_UP);
                 }
             }
         }
@@ -342,9 +445,7 @@ void Handle_Buttons(void) {
                     LCD_Draw_Player(0, player_y);
                     Check_Collision();
 
-                    Buzzer_Play(800);
-                    extern uint32_t buzzer_stop_time;
-                    buzzer_stop_time = ms_tick + 50;
+                    Sound_Play(SFX_MOVE_DOWN);
                 }
             }
         }
@@ -460,8 +561,10 @@ int main(void)
 
     // 啟動蜂鳴器 PWM 與 TIM6 中斷
     HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
-    Buzzer_Play(0); // 初始靜音
     HAL_TIM_Base_Start_IT(&htim6);
+
+    // 播放開機音效 (非阻塞，不影響畫面與七段顯示器)
+    Sound_Play(SFX_BOOT);
 
     uint32_t tick_last_500ms = ms_tick;
 
@@ -471,11 +574,8 @@ int main(void)
   /* USER CODE BEGIN WHILE */
     while (1)
     {
-    	/* --- 音效關閉控制 --- */
-    	        if (buzzer_stop_time > 0 && ms_tick >= buzzer_stop_time) {
-    	            Buzzer_Play(0);
-    	            buzzer_stop_time = 0;
-    	        }
+    	/* --- 非阻塞式音效推進 --- */
+    	        Sound_Update();
 
     	        /* --- 遊戲主邏輯 --- */
     	        if (ms_tick - tick_last_500ms >= 500) {
