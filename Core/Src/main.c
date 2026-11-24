@@ -3,16 +3,16 @@
   ******************************************************************************
   * @file           : main.c
   * @brief          : Main program body
-  ******************************************************************************
-  * @attention
   *
-  * Copyright (c) 2026 STMicroelectronics.
-  * All rights reserved.
+  * [版本紀錄]
+  * v1.0 (基礎遊玩與修復版)
+  * - 實作 7x5 網格系統、戰機控制 (SW2/SW3)、子彈定時生成與推進。
+  * - 修復 1: 加入開始畫面指示，螢幕中央顯示 "PRESS SW1 TO START"。
+  * - 修復 2: 遊戲進行中保留棋盤格背景（修改 LCD_Render_Grid 不清空為全黑）。
+  * - 修復 3: Game Over 狀態加入畫面提示，顯示 "GAME OVER"。
   *
-  * This software is licensed under terms that can be found in the LICENSE file
-  * in the root directory of this software component.
-  * If no LICENSE file comes with this software, it is provided AS-IS.
-  *
+  * [待開發版本]
+  * v2.0 (預計實作: 七段顯示器存活計分、蜂鳴器遊戲音效)
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -24,6 +24,8 @@
 
 #include "st7735.h"
 #include "fonts.h"
+#include <stdlib.h>
+#include <stdbool.h>
 
 /* USER CODE END Includes */
 
@@ -46,6 +48,30 @@
 
 /* USER CODE BEGIN PV */
 
+/* --- 遊戲狀態定義 --- */
+typedef enum {
+    STATE_READY,     // 開機待機（等待 SW1 開始）
+    STATE_PLAYING,   // 遊戲進行中
+    STATE_PAUSED,    // 遊戲暫停（按下 SW1 切換）
+    STATE_GAMEOVER   // 被擊中結束
+} GameState;
+
+/* --- 全域變數 --- */
+volatile GameState game_state = STATE_READY;
+
+uint8_t bullet_grid[7][5] = {0}; // 7x5 網格：0=無子彈, 1=敵方子彈
+uint8_t player_y = 2;            // 我方戰機初始在 (0, 2)
+
+uint16_t survival_score = 0;     // 存活時間（秒）
+bool seg_blink_on = true;        // Game Over 閃爍開關
+
+/* Timer 中斷產生的時間旗標 */
+volatile bool flag_500ms = false;
+volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
+
+/* 定義棋盤格背景深色 */
+#define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -58,15 +84,14 @@ static void MX_SPI1_Init(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-/* USER CODE BEGIN 0 */
 
 /* --- 螢幕與網格尺寸定義 --- */
 #define LCD_W  160
 #define LCD_H  128
 
-/* 7x5 網格計算：每個格子寬約 22 px、高約 25 px */
-#define CELL_W 23  // 22
-#define CELL_H 26  // 25
+/* 7x5 網格計算：每個格子寬 23 px、高 26 px */
+#define CELL_W 23
+#define CELL_H 26
 
 /* 將網格座標 (gx, gy) 換算成該格左上角的螢幕像素 (px, py) */
 #define GET_PX(gx) ((gx) * CELL_W)
@@ -110,32 +135,168 @@ void LCD_Draw_Bullet(uint8_t gx, uint8_t gy) {
     uint16_t cx = px + (CELL_W / 2);
     uint16_t cy = py + (CELL_H / 2);
 
-    // 內外圈兩色相疊，橘紅色外框 + 黃色內核 (沒有定義橘色，這裡用紅色代替)
+    // 內外圈兩色相疊，紅外框 + 黃內核
     ST7735_FillRectangleFast(cx - 4, cy - 4, 8, 8, ST7735_RED);
     ST7735_FillRectangleFast(cx - 2, cy - 2, 4, 4, ST7735_YELLOW);
 }
 
-/* 繪製測試用棋盤格背景 */
-void LCD_Draw_Checkerboard(void) {
-    // 定義一個深灰色當作淺色格 (RGB565: 0x4208)
-    uint16_t COLOR_DARK_GRAY = ST7735_COLOR565(64, 64, 64);
+/* 繪製單一棋盤格背景底色 */
+void LCD_Draw_Cell_Background(uint8_t x, uint8_t y) {
+    uint16_t px = GET_PX(x);
+    uint16_t py = GET_PY(y);
+    if ((x + y) % 2 == 0) {
+        ST7735_FillRectangleFast(px, py, CELL_W, CELL_H, COLOR_DARK_GRAY);
+    } else {
+        ST7735_FillRectangleFast(px, py, CELL_W, CELL_H, ST7735_BLACK);
+    }
+}
 
+/* 繪製完整測試用棋盤格背景 */
+void LCD_Draw_Checkerboard(void) {
     for (uint8_t x = 0; x < 7; x++) {
         for (uint8_t y = 0; y < 5; y++) {
-            uint16_t px = GET_PX(x);
-            uint16_t py = GET_PY(y);
+            LCD_Draw_Cell_Background(x, y);
+        }
+    }
+}
 
-            // 灰黑相間
-            if ((x + y) % 2 == 0) {
-                ST7735_FillRectangleFast(px, py, CELL_W, CELL_H, COLOR_DARK_GRAY);
-            } else {
-                ST7735_FillRectangleFast(px, py, CELL_W, CELL_H, ST7735_BLACK);
+/* --- 遊戲畫面狀態提示 --- */
+void Draw_Ready_Screen(void) {
+    LCD_Draw_Checkerboard();
+    LCD_Draw_Player(0, 2);
+    LCD_Draw_Enemy(6, 2);
+    // 在畫面中央顯示開始提示 (使用背景色蓋住字體背後)
+    ST7735_WriteString(20, 55, "PRESS SW1 TO START", Font_7x10, ST7735_WHITE, ST7735_BLACK);
+}
+
+void Draw_GameOver_Screen(void) {
+    ST7735_WriteString(40, 55, "GAME OVER", Font_11x18, ST7735_RED, ST7735_BLACK);
+}
+
+/* --- 遊戲邏輯與初始化 --- */
+
+void Game_Reset(void) {
+    for (int x = 0; x < 7; x++) {
+        for (int y = 0; y < 5; y++) {
+            bullet_grid[x][y] = 0;
+        }
+    }
+    player_y = 2;
+    survival_score = 0;
+    tick_500ms_count = 0;
+    seg_blink_on = true;
+
+    // 清空並重繪遊戲初始狀態
+    ST7735_FillScreenFast(ST7735_BLACK);
+    LCD_Draw_Checkerboard();
+    LCD_Draw_Player(0, player_y);
+    LCD_Draw_Enemy(6, 2);
+}
+
+/* 生成一波新子彈 */
+void Spawn_Bullet_Wave(void) {
+    uint8_t count = (rand() % 3) + 2; // 產生 2~4 顆
+    uint8_t spawned = 0;
+
+    while (spawned < count) {
+        uint8_t rand_y = rand() % 5;
+        // 為了不蓋掉敵機本體，從 x=5 出現
+        if (bullet_grid[5][rand_y] == 0) {
+            bullet_grid[5][rand_y] = 1;
+            spawned++;
+        }
+    }
+}
+
+/* 子彈向左推進一格 */
+void Update_Bullets(void) {
+    for (int x = 0; x < 5; x++) {
+        for (int y = 0; y < 5; y++) {
+            bullet_grid[x][y] = bullet_grid[x + 1][y];
+        }
+    }
+    for (int y = 0; y < 5; y++) {
+        bullet_grid[5][y] = 0;
+    }
+}
+
+/* 碰撞檢查 */
+void Check_Collision(void) {
+    if (bullet_grid[0][player_y] == 1) {
+        game_state = STATE_GAMEOVER;
+        Draw_GameOver_Screen(); // 顯示遊戲結束文字
+        // TODO: (v2.0) 加入蜂鳴器失敗音效
+    }
+}
+
+/* 網格畫面更新 (結合底層驅動) */
+void LCD_Render_Grid(void) {
+    for (uint8_t x = 0; x < 6; x++) { // 不重畫敵機所在的 x=6
+        for (uint8_t y = 0; y < 5; y++) {
+
+            // 修復2: 清空該格時，畫回原本的棋盤格底色，而非全黑
+            LCD_Draw_Cell_Background(x, y);
+
+            // 畫子彈
+            if (bullet_grid[x][y] == 1) {
+                LCD_Draw_Bullet(x, y);
+            }
+
+            // 畫玩家 (若在此格)
+            if (x == 0 && y == player_y) {
+                LCD_Draw_Player(0, player_y);
             }
         }
     }
 }
 
-/* USER CODE END 0 */
+/* 按鍵處理函式 */
+void Handle_Buttons(void) {
+    static uint32_t last_btn_time = 0;
+    if (HAL_GetTick() - last_btn_time < 200) return; // 防彈跳
+
+    // SW1 (開始/暫停/重置)
+    if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET) {
+        last_btn_time = HAL_GetTick();
+        if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
+            srand(HAL_GetTick()); // 隨機種子
+            Game_Reset();
+            game_state = STATE_PLAYING;
+        } else if (game_state == STATE_PLAYING) {
+            game_state = STATE_PAUSED;
+        } else if (game_state == STATE_PAUSED) {
+            game_state = STATE_PLAYING;
+        }
+        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) == GPIO_PIN_RESET);
+    }
+
+    // SW2 (向上移動 y-1)
+    if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET) {
+        last_btn_time = HAL_GetTick();
+        if (player_y > 0) {
+            // 擦除原位置，畫回棋盤底色
+            LCD_Draw_Cell_Background(0, player_y);
+            player_y--;
+            LCD_Draw_Player(0, player_y);
+            Check_Collision();
+            // TODO: (v2.0) 加入蜂鳴器移動音效
+        }
+        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4) == GPIO_PIN_RESET);
+    }
+
+    // SW3 (向下移動 y+1)
+    if (game_state == STATE_PLAYING && HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET) {
+        last_btn_time = HAL_GetTick();
+        if (player_y < 4) {
+            // 擦除原位置，畫回棋盤底色
+            LCD_Draw_Cell_Background(0, player_y);
+            player_y++;
+            LCD_Draw_Player(0, player_y);
+            Check_Collision();
+        }
+        while(HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6) == GPIO_PIN_RESET);
+    }
+}
 /* USER CODE END 0 */
 
 /**
@@ -168,32 +329,59 @@ int main(void)
   MX_GPIO_Init();
   MX_SPI1_Init();
   /* USER CODE BEGIN 2 */
-  /* USER CODE BEGIN 2 */
 
-    /* 1. 初始化螢幕 */
+    /* 初始化螢幕 */
     ST7735_Init();
+    ST7735_FillScreenFast(ST7735_BLACK);
 
-    /* 2. 畫出背景格線 (方便除錯，正式遊戲可改為 ST7735_FillScreenFast(ST7735_BLACK)) */
-    LCD_Draw_Checkerboard();
+    /* 修復1: 開機時繪製包含提示文字的 READY 畫面 */
+    Draw_Ready_Screen();
+    game_state = STATE_READY;
 
-    /* 3. 畫出我方戰機：左側中央 (x=0, y=2) */
-    LCD_Draw_Player(0, 2);
+    uint32_t tick_last_500ms = HAL_GetTick();
 
-    /* 4. 畫出敵方戰機：右側中央 (x=6, y=2) */
-    LCD_Draw_Enemy(6, 2);
-
-    /* 5. 畫出幾顆測試用子彈 (隨機挑選幾個格子) */
-    LCD_Draw_Bullet(2, 0); // 上方子彈
-    LCD_Draw_Bullet(4, 2); // 中間子彈 (朝向我方)
-    LCD_Draw_Bullet(3, 4); // 下方子彈
-
-    /* USER CODE END 2 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
   /* USER CODE BEGIN WHILE */
-  while (1)
-  {
+    while (1)
+    {
+        Handle_Buttons();
+
+        if (HAL_GetTick() - tick_last_500ms >= 500) {
+            tick_last_500ms = HAL_GetTick();
+
+            if (game_state == STATE_PLAYING) {
+                tick_500ms_count++;
+
+                // 子彈推進
+                Update_Bullets();
+
+                // 計分
+                if (tick_500ms_count % 2 == 0) {
+                    if (survival_score < 9999) survival_score++;
+                }
+
+                // 生成新子彈
+                if (tick_500ms_count % 3 == 0) {
+                    Spawn_Bullet_Wave();
+                }
+
+                if (tick_500ms_count >= 6) {
+                    tick_500ms_count = 0;
+                }
+
+                // 畫面更新與碰撞
+                LCD_Render_Grid();
+                Check_Collision();
+
+            } else if (game_state == STATE_GAMEOVER) {
+                seg_blink_on = !seg_blink_on;
+            }
+        }
+
+        // TODO: (v2.0) 根據 survival_score 與 seg_blink_on 更新七段顯示器
+        // TODO: (v2.0) 根據 game_state 與 PWM 更新蜂鳴器
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -296,13 +484,19 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOB, TFT_RST_Pin|TFT_CS_Pin|TFT_DC_Pin, GPIO_PIN_RESET);
 
-  /*Configure GPIO pins : PB0 PB1 PB2 */
-  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1|GPIO_PIN_2;
+  /*Configure GPIO pins : TFT_RST_Pin TFT_CS_Pin TFT_DC_Pin */
+  GPIO_InitStruct.Pin = TFT_RST_Pin|TFT_CS_Pin|TFT_DC_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PB3 PB4 PB6 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
 }
