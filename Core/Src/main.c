@@ -17,6 +17,18 @@
   *
   * v2.1 (操作手感優化)
   * - 修復: 按鍵防彈跳改為「非阻塞式邊緣觸發」，解決按住方向鍵時子彈會停止移動的 Bug。
+  *
+  * v2.2 (非阻塞式旋律音效系統升級)
+  * - 實作: 封裝 Sound_Play() 與 Sound_Update() 音效副程式，統一管理全遊戲旋律。
+  * - 新增: 開機上行琶音音效 (SFX_BOOT)，於進入 READY 狀態時自動播放。
+  * - 優化: 替換 Game Over 音效為 Super Mario 經典旋律 (SFX_GAMEOVER)，並支援 SW1 重置即時靜音。
+  *
+  * v2.3 (暫停介面、音效修復、渲染優化與戰機重繪)
+  * - 更新: 我方戰機外型精緻化，敵方戰機升級為佔據 3 格的大型 Boss 外觀。
+  * - 新增: 遊戲暫停畫面提示 (Draw_Pause_Screen)，按下 SW1 暫停時顯示 "PAUSED"。
+  * - 優化: 移除戰機上下移動短音效，避免干擾旋律與碰撞音效判定。
+  * - 修復: 確保玩家主動按鍵移動撞上子彈時完整觸發 Game Over 畫面與死亡旋律。
+  * - 優化: 移除 Game_Reset() 多餘全黑清除以消除重置閃爍、修復解除暫停瞬間跳格，並減少七段顯示器重複除法運算。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -48,7 +60,7 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
- SPI_HandleTypeDef hspi1;
+SPI_HandleTypeDef hspi1;
 
 TIM_HandleTypeDef htim6;
 TIM_HandleTypeDef htim21;
@@ -73,17 +85,16 @@ uint16_t survival_score = 0;     // 存活時間（秒）
 bool seg_blink_on = true;        // Game Over 閃爍開關
 
 /* Timer 中斷產生的時間旗標 */
-volatile bool flag_500ms = false;
 volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
-volatile uint32_t ms_tick = 0; // 供遊戲計時用的 1ms 計數器
+volatile uint32_t ms_tick = 0;         // 供遊戲計時用的 1ms 計數器
+uint32_t tick_last_500ms = 0;          // 500ms 節拍基準時間
 
 /* 定義棋盤格背景深色 */
 #define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
 
 /* --- 七段顯示器相關變數 --- */
 const uint8_t seg7_table[] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x00 }; // 0~9, 全暗(10)
-uint8_t seg7_data[4] = { 0 };       // 存放要顯示的四個數字
-uint8_t dot_matrix_data[8] = { 0 }; // 點矩陣資料 (本次不用，填 0 關閉)
+uint8_t seg7_data[4] = { 10, 10, 10, 0 }; // 存放要顯示的四個數字 (預設顯示 0)
 
 /* --- 音符頻率定義 (Hz) --- */
 #define NOTE_REST 0
@@ -108,13 +119,11 @@ typedef struct {
 typedef enum {
     SFX_NONE = 0,
     SFX_BOOT,       // 開機音效
-    SFX_GAMEOVER,   // Super Mario Game Over 音效
-    SFX_MOVE_UP,    // 戰機上移音效
-    SFX_MOVE_DOWN   // 戰機下移音效
+    SFX_GAMEOVER    // Super Mario Game Over 音效
 } SoundID_t;
 
 /* 1. 開機音效：8-bit 街機上行琶音 (總長約 450ms) */
-const Note_t MELODY_BOOT[] = {
+static const Note_t MELODY_BOOT[] = {
     {NOTE_C5, 80}, {NOTE_REST, 15},
     {NOTE_E5, 80}, {NOTE_REST, 15},
     {NOTE_G5, 80}, {NOTE_REST, 15},
@@ -122,7 +131,7 @@ const Note_t MELODY_BOOT[] = {
 };
 
 /* 2. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
-const Note_t MELODY_GAMEOVER[] = {
+static const Note_t MELODY_GAMEOVER[] = {
     {NOTE_C5,  150}, {NOTE_REST, 30},
     {NOTE_G4,  150}, {NOTE_REST, 30},
     {NOTE_E4,  200}, {NOTE_REST, 20},
@@ -130,10 +139,6 @@ const Note_t MELODY_GAMEOVER[] = {
     {NOTE_GS4, 140}, {NOTE_AS4, 140}, {NOTE_GS4, 140},
     {NOTE_G4,  120}, {NOTE_F4,  120}, {NOTE_G4,  450}
 };
-
-/* 3. 戰機上下移動短音效 (50ms) */
-const Note_t MELODY_MOVE_UP[]   = { {1000, 50} };
-const Note_t MELODY_MOVE_DOWN[] = { {800,  50} };
 
 /* 音效播放器狀態變數 */
 const Note_t *current_melody = NULL;
@@ -151,6 +156,7 @@ static void MX_TIM6_Init(void);
 static void MX_TIM21_Init(void);
 /* USER CODE BEGIN PFP */
 void Display_Output(void);
+void Update_Score_Display(uint16_t score);
 void Buzzer_Play(uint32_t freq);
 void Sound_Play(SoundID_t sfx_id);
 void Sound_Update(void);
@@ -173,33 +179,37 @@ void Sound_Update(void);
 
 /* --- 繪圖函式實作 --- */
 
-/* 繪製我方戰機（機頭朝右） */
+/* 繪製我方戰機（機頭朝右）- v2.3 精緻化造型 */
 void LCD_Draw_Player(uint8_t gx, uint8_t gy) {
     uint16_t px = GET_PX(gx);
     uint16_t py = GET_PY(gy);
     uint16_t mid_y = py + (CELL_H / 2);
 
     // 1. 上下機翼（白色，靠近左側）
-    ST7735_FillRectangleFast(px + 2, py + 3, 6, CELL_H - 6, ST7735_WHITE);
+    ST7735_FillRectangleFast(px + 8, py + 2, 5, CELL_H - 4, ST7735_WHITE);
+    ST7735_FillRectangleFast(px, mid_y - 5, 3, 10, ST7735_WHITE);
     // 2. 主機身（青藍色，橫向）
-    ST7735_FillRectangleFast(px + 4, mid_y - 3, CELL_W - 8, 6, ST7735_CYAN);
+    ST7735_FillRectangleFast(px + 2, mid_y - 3, CELL_W - 4, 6, 0x057F);
     // 3. 機頭尖端（白色）
-    ST7735_FillRectangleFast(px + CELL_W - 5, mid_y - 1, 4, 3, ST7735_WHITE);
+    ST7735_FillRectangleFast(px + CELL_W - 4, mid_y - 1, 4, 2, ST7735_WHITE);
 }
 
-/* 繪製敵方戰機（固定在 6, 2，機頭朝左） */
+/* 繪製敵方戰機（起點改為 6, 1，機頭朝左，佔據 3 格）- v2.3 大型 Boss 造型 */
 void LCD_Draw_Enemy(uint8_t gx, uint8_t gy) {
     uint16_t px = GET_PX(gx);
     uint16_t py = GET_PY(gy);
-    uint16_t mid_y = py + (CELL_H / 2);
+    uint16_t mid_y = py + (3 * CELL_H / 2); // 取 3 格的中間點
 
     // 1. 敵機厚重機翼（紅色）
-    ST7735_FillRectangleFast(px + 8, py + 2, 10, CELL_H - 4, ST7735_RED);
+    ST7735_FillRectangleFast(px + 8, py + 11, 15, 2 * CELL_H + 4, ST7735_RED);
     // 2. 朝左雙炮管（紅色）
-    ST7735_FillRectangleFast(px + 2, py + 5, 8, 3, ST7735_RED);
-    ST7735_FillRectangleFast(px + 2, py + CELL_H - 8, 8, 3, ST7735_RED);
+    ST7735_FillRectangleFast(px - 1, py + CELL_H, 9, 6, ST7735_RED);
+    ST7735_FillRectangleFast(px - 1, py + 2*CELL_H -5, 9, 6, ST7735_RED);
+
+    ST7735_FillRectangleFast(px + 2, py + CELL_H -9, 9, 4, ST7735_RED);
+    ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H +5, 9, 4, ST7735_RED);
     // 3. 中央能量核心（亮黃色）
-    ST7735_FillRectangleFast(px + 10, mid_y - 3, 6, 6, ST7735_YELLOW);
+    ST7735_FillRectangleFast(px + 13, mid_y - 9, 10, 18, ST7735_YELLOW);
 }
 
 /* 繪製敵方子彈 */
@@ -225,7 +235,7 @@ void LCD_Draw_Cell_Background(uint8_t x, uint8_t y) {
     }
 }
 
-/* 繪製完整測試用棋盤格背景 */
+/* 繪製完整棋盤格背景 */
 void LCD_Draw_Checkerboard(void) {
     for (uint8_t x = 0; x < 7; x++) {
         for (uint8_t y = 0; y < 5; y++) {
@@ -238,13 +248,16 @@ void LCD_Draw_Checkerboard(void) {
 void Draw_Ready_Screen(void) {
     LCD_Draw_Checkerboard();
     LCD_Draw_Player(0, 2);
-    LCD_Draw_Enemy(6, 2);
-    // 在畫面中央顯示開始提示 (使用背景色蓋住字體背後)
-    ST7735_WriteString(20, 55, "PRESS SW1 TO START", Font_7x10, ST7735_WHITE, ST7735_BLACK);
+    LCD_Draw_Enemy(6, 1); // Boss 位於 (6,1)
+    ST7735_WriteString(17, 59, "PRESS SW1 TO START", Font_7x10, ST7735_WHITE, ST7735_BLACK);
+}
+
+void Draw_Pause_Screen(void) {
+    ST7735_WriteString(47, 55, "PAUSED", Font_11x18, ST7735_WHITE, ST7735_BLACK);
 }
 
 void Draw_GameOver_Screen(void) {
-    ST7735_WriteString(40, 55, "GAME OVER", Font_11x18, ST7735_RED, ST7735_BLACK);
+    ST7735_WriteString(31, 55, "GAME OVER", Font_11x18, ST7735_RED, ST7735_BLACK);
 }
 
 /* --- 遊戲邏輯與初始化 --- */
@@ -259,12 +272,14 @@ void Game_Reset(void) {
     survival_score = 0;
     tick_500ms_count = 0;
     seg_blink_on = true;
+    tick_last_500ms = ms_tick;
 
-    // 清空並重繪遊戲初始狀態
-    ST7735_FillScreenFast(ST7735_BLACK);
+    Update_Score_Display(survival_score);
+
+    // 直接重繪棋盤格覆蓋全螢幕，避免先塗黑造成的畫面閃爍
     LCD_Draw_Checkerboard();
     LCD_Draw_Player(0, player_y);
-    LCD_Draw_Enemy(6, 2);
+    LCD_Draw_Enemy(6, 1); // Boss 位於 (6,1)
 }
 
 /* 生成一波新子彈 */
@@ -274,7 +289,7 @@ void Spawn_Bullet_Wave(void) {
 
     while (spawned < count) {
         uint8_t rand_y = rand() % 5;
-        // 為了不蓋掉敵機本體，從 x=5 出現
+        // 從 x=5 出現
         if (bullet_grid[5][rand_y] == 0) {
             bullet_grid[5][rand_y] = 1;
             spawned++;
@@ -295,19 +310,18 @@ void Update_Bullets(void) {
 }
 
 /* 蜂鳴器控制函式 */
-// freq: 頻率(Hz), 傳入 0 代表關閉聲音
 void Buzzer_Play(uint32_t freq) {
     if (freq == 0) {
         __HAL_TIM_SET_COMPARE(&htim21, TIM_CHANNEL_1, 0); // 關閉 PWM
     } else {
         // 時脈為 32MHz，PSC 為 31，計數頻率為 1MHz (1000000)
         uint32_t arr_val = (1000000 / freq) - 1;
-        __HAL_TIM_SET_AUTORELOAD(&htim21, arr_val);       // 設定音調
+        __HAL_TIM_SET_AUTORELOAD(&htim21, arr_val);                     // 設定音調
         __HAL_TIM_SET_COMPARE(&htim21, TIM_CHANNEL_1, (arr_val + 1) / 2); // 50% 音量
     }
 }
 
-/* --- 新增：啟動指定音效副程式 --- */
+/* 啟動指定音效副程式 */
 void Sound_Play(SoundID_t sfx_id) {
     switch (sfx_id) {
         case SFX_BOOT:
@@ -317,14 +331,6 @@ void Sound_Play(SoundID_t sfx_id) {
         case SFX_GAMEOVER:
             current_melody = MELODY_GAMEOVER;
             melody_len = sizeof(MELODY_GAMEOVER) / sizeof(Note_t);
-            break;
-        case SFX_MOVE_UP:
-            current_melody = MELODY_MOVE_UP;
-            melody_len = sizeof(MELODY_MOVE_UP) / sizeof(Note_t);
-            break;
-        case SFX_MOVE_DOWN:
-            current_melody = MELODY_MOVE_DOWN;
-            melody_len = sizeof(MELODY_MOVE_DOWN) / sizeof(Note_t);
             break;
         case SFX_NONE:
         default:
@@ -340,7 +346,7 @@ void Sound_Play(SoundID_t sfx_id) {
     note_end_time = ms_tick + current_melody[0].duration;
 }
 
-/* --- 新增：非阻塞式音效推進副程式 (放於主迴圈) --- */
+/* 非阻塞式音效推進副程式 (放於主迴圈) */
 void Sound_Update(void) {
     if (current_melody == NULL) return;
 
@@ -362,9 +368,10 @@ void Sound_Update(void) {
 void Check_Collision(void) {
     if (bullet_grid[0][player_y] == 1) {
         game_state = STATE_GAMEOVER;
-        Draw_GameOver_Screen(); // 顯示遊戲結束文字
-
-        Sound_Play(SFX_GAMEOVER); // 播放新 Game Over 旋律
+        seg_blink_on = true;
+        Update_Score_Display(survival_score);
+        Draw_GameOver_Screen();    // 顯示遊戲結束文字
+        Sound_Play(SFX_GAMEOVER);  // 播放 Game Over 旋律
     }
 }
 
@@ -373,7 +380,7 @@ void LCD_Render_Grid(void) {
     for (uint8_t x = 0; x < 6; x++) { // 不重畫敵機所在的 x=6
         for (uint8_t y = 0; y < 5; y++) {
 
-            // 修復2: 清空該格時，畫回原本的棋盤格底色，而非全黑
+            // 清空該格時，畫回原本的棋盤格底色
             LCD_Draw_Cell_Background(x, y);
 
             // 畫子彈
@@ -389,7 +396,7 @@ void LCD_Render_Grid(void) {
     }
 }
 
-/* 按鍵處理函式 (v2.1 非阻塞式防彈跳) */
+/* 按鍵處理函式 (非阻塞式邊緣觸發防彈跳) */
 void Handle_Buttons(void) {
     static uint32_t last_btn_time = 0;
 
@@ -404,19 +411,22 @@ void Handle_Buttons(void) {
     GPIO_PinState curr_sw3_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6);
 
     // 每 50ms 檢查一次按鍵狀態 (非阻塞式防彈跳)
-    if (ms_tick - last_btn_time > 50) {
+    if (ms_tick - last_btn_time >= 50) {
 
         /* === 處理 SW1 (開始/暫停/重置) === */
         if (last_sw1_state == GPIO_PIN_SET && curr_sw1_state == GPIO_PIN_RESET) {
             if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
                 srand(ms_tick);
-                Game_Reset();
                 Sound_Play(SFX_NONE);
+                Game_Reset();
                 game_state = STATE_PLAYING;
             } else if (game_state == STATE_PLAYING) {
                 game_state = STATE_PAUSED;
+                Draw_Pause_Screen();
             } else if (game_state == STATE_PAUSED) {
+                tick_last_500ms = ms_tick; // 重置節拍基準，避免解除暫停瞬間子彈跳格
                 game_state = STATE_PLAYING;
+                LCD_Render_Grid();
             }
         }
         last_sw1_state = curr_sw1_state;
@@ -429,8 +439,6 @@ void Handle_Buttons(void) {
                     player_y--;
                     LCD_Draw_Player(0, player_y);
                     Check_Collision();
-
-                    Sound_Play(SFX_MOVE_UP);
                 }
             }
         }
@@ -444,8 +452,6 @@ void Handle_Buttons(void) {
                     player_y++;
                     LCD_Draw_Player(0, player_y);
                     Check_Collision();
-
-                    Sound_Play(SFX_MOVE_DOWN);
                 }
             }
         }
@@ -465,9 +471,9 @@ void Update_Score_Display(uint16_t score) {
     }
 
     uint8_t thousands = score / 1000;
-    uint8_t hundreds = (score / 100) % 10;
-    uint8_t tens = (score / 10) % 10;
-    uint8_t units = score % 10;
+    uint8_t hundreds  = (score / 100) % 10;
+    uint8_t tens      = (score / 10) % 10;
+    uint8_t units     = score % 10;
 
     // 前綴 0 遮沒 (不顯示前面的 0)
     seg7_data[0] = (score >= 1000) ? thousands : 10;
@@ -476,7 +482,7 @@ void Update_Score_Display(uint16_t score) {
     seg7_data[3] = units; // 個位數永遠顯示
 }
 
-/* 七段與點矩陣硬體掃描函式 (來自 Lab02) */
+/* 七段與點矩陣硬體掃描函式 */
 void Display_Output(void) {
     static uint8_t scan_cnt = 0;
 
@@ -491,22 +497,22 @@ void Display_Output(void) {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, (scan_cnt & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
     // Turn on Display Output
-    if(scan_cnt < 8) { // 點矩陣 (關閉)
+    if (scan_cnt < 8) { // 點矩陣 (關閉)
         // 保持全暗
-    } else {           // 七段顯示器
+    } else {            // 七段顯示器
         uint8_t current_seg = seg7_table[seg7_data[scan_cnt - 8]];
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4, current_seg & 0x01 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5, current_seg & 0x02 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6, current_seg & 0x04 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7, current_seg & 0x08 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8, current_seg & 0x10 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9, current_seg & 0x20 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, current_seg & 0x40 ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, current_seg & 0x80 ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_seg & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5,  (current_seg & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6,  (current_seg & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7,  (current_seg & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8,  (current_seg & 0x10) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9,  (current_seg & 0x20) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, (current_seg & 0x40) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, (current_seg & 0x80) ? GPIO_PIN_SET : GPIO_PIN_RESET);
     }
 
-    scan_cnt ++;
-    if(scan_cnt >= 12) scan_cnt = 0;
+    scan_cnt++;
+    if (scan_cnt >= 12) scan_cnt = 0;
 }
 
 /* TIM6 中斷回呼函式 (每 1ms 觸發) */
@@ -553,11 +559,11 @@ int main(void)
 
     /* 初始化螢幕 */
     ST7735_Init();
-    ST7735_FillScreenFast(ST7735_BLACK);
 
-    /* 修復1: 開機時繪製包含提示文字的 READY 畫面 */
+    /* 開機時繪製包含提示文字的 READY 畫面 */
     Draw_Ready_Screen();
     game_state = STATE_READY;
+    Update_Score_Display(0);
 
     // 啟動蜂鳴器 PWM 與 TIM6 中斷
     HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
@@ -566,7 +572,7 @@ int main(void)
     // 播放開機音效 (非阻塞，不影響畫面與七段顯示器)
     Sound_Play(SFX_BOOT);
 
-    uint32_t tick_last_500ms = ms_tick;
+    tick_last_500ms = ms_tick;
 
   /* USER CODE END 2 */
 
@@ -574,48 +580,49 @@ int main(void)
   /* USER CODE BEGIN WHILE */
     while (1)
     {
-    	/* --- 非阻塞式音效推進 --- */
-    	        Sound_Update();
+        /* --- 非阻塞式音效推進 --- */
+        Sound_Update();
 
-    	        /* --- 遊戲主邏輯 --- */
-    	        if (ms_tick - tick_last_500ms >= 500) {
-    	            tick_last_500ms = ms_tick;
+        /* --- 遊戲主邏輯 (每 500ms 觸發) --- */
+        if (ms_tick - tick_last_500ms >= 500) {
+            tick_last_500ms = ms_tick;
 
-    	            if (game_state == STATE_PLAYING) {
-    	                tick_500ms_count++;
+            if (game_state == STATE_PLAYING) {
+                tick_500ms_count++;
 
-    	                Update_Bullets();
+                Update_Bullets();
 
-    	                // 計分
-    	                if (tick_500ms_count % 2 == 0) {
-    	                    if (survival_score < 9999) survival_score++;
-    	                }
+                // 每 1.0 秒計分
+                if (tick_500ms_count % 2 == 0) {
+                    if (survival_score < 9999) survival_score++;
+                    Update_Score_Display(survival_score);
+                }
 
-    	                if (tick_500ms_count % 3 == 0) {
-    	                    Spawn_Bullet_Wave();
-    	                }
+                // 每 1.5 秒生成一波新子彈
+                if (tick_500ms_count % 3 == 0) {
+                    Spawn_Bullet_Wave();
+                }
 
-    	                if (tick_500ms_count >= 6) {
-    	                    tick_500ms_count = 0;
-    	                }
+                if (tick_500ms_count >= 6) {
+                    tick_500ms_count = 0;
+                }
 
-    	                LCD_Render_Grid();
-    	                Check_Collision();
+                LCD_Render_Grid();
+                Check_Collision();
 
-    	            } else if (game_state == STATE_GAMEOVER) {
-    	                seg_blink_on = !seg_blink_on; // 切換閃爍狀態
-    	            }
-    	        }
+            } else if (game_state == STATE_GAMEOVER) {
+                seg_blink_on = !seg_blink_on; // 切換閃爍狀態
+                Update_Score_Display(survival_score);
+            }
+        }
 
-    	        // 即時更新七段顯示器數值
-    	        Update_Score_Display(survival_score);
+        /* --- 按鍵控制 --- */
+        Handle_Buttons();
 
-    	        /* --- 按鍵控制 --- */
-    	        Handle_Buttons();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-  }
+    }
   /* USER CODE END 3 */
 }
 
@@ -669,14 +676,6 @@ void SystemClock_Config(void)
   */
 static void MX_SPI1_Init(void)
 {
-
-  /* USER CODE BEGIN SPI1_Init 0 */
-
-  /* USER CODE END SPI1_Init 0 */
-
-  /* USER CODE BEGIN SPI1_Init 1 */
-
-  /* USER CODE END SPI1_Init 1 */
   /* SPI1 parameter configuration*/
   hspi1.Instance = SPI1;
   hspi1.Init.Mode = SPI_MODE_MASTER;
@@ -694,10 +693,6 @@ static void MX_SPI1_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN SPI1_Init 2 */
-
-  /* USER CODE END SPI1_Init 2 */
-
 }
 
 /**
@@ -707,16 +702,8 @@ static void MX_SPI1_Init(void)
   */
 static void MX_TIM6_Init(void)
 {
-
-  /* USER CODE BEGIN TIM6_Init 0 */
-
-  /* USER CODE END TIM6_Init 0 */
-
   TIM_MasterConfigTypeDef sMasterConfig = {0};
 
-  /* USER CODE BEGIN TIM6_Init 1 */
-
-  /* USER CODE END TIM6_Init 1 */
   htim6.Instance = TIM6;
   htim6.Init.Prescaler = 32-1;
   htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -732,10 +719,6 @@ static void MX_TIM6_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM6_Init 2 */
-
-  /* USER CODE END TIM6_Init 2 */
-
 }
 
 /**
@@ -745,17 +728,9 @@ static void MX_TIM6_Init(void)
   */
 static void MX_TIM21_Init(void)
 {
-
-  /* USER CODE BEGIN TIM21_Init 0 */
-
-  /* USER CODE END TIM21_Init 0 */
-
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
-  /* USER CODE BEGIN TIM21_Init 1 */
-
-  /* USER CODE END TIM21_Init 1 */
   htim21.Instance = TIM21;
   htim21.Init.Prescaler = 32-1;
   htim21.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -780,11 +755,7 @@ static void MX_TIM21_Init(void)
   {
     Error_Handler();
   }
-  /* USER CODE BEGIN TIM21_Init 2 */
-
-  /* USER CODE END TIM21_Init 2 */
   HAL_TIM_MspPostInit(&htim21);
-
 }
 
 /**
@@ -835,38 +806,16 @@ static void MX_GPIO_Init(void)
 
 }
 
-/* USER CODE BEGIN 4 */
-
-/* USER CODE END 4 */
-
-/**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
 void Error_Handler(void)
 {
-  /* USER CODE BEGIN Error_Handler_Debug */
-  /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
   while (1)
   {
   }
-  /* USER CODE END Error_Handler_Debug */
 }
 
 #ifdef  USE_FULL_ASSERT
-/**
-  * @brief  Reports the name of the source file and the source line number
-  *         where the assert_param error has occurred.
-  * @param  file: pointer to the source file name
-  * @param  line: assert_param error line source number
-  * @retval None
-  */
 void assert_failed(uint8_t *file, uint32_t line)
 {
-  /* USER CODE BEGIN 6 */
-  /* User can add his own implementation to report the file name and line number,
-     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
-  /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
