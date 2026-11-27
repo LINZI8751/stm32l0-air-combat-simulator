@@ -29,6 +29,12 @@
   * - 優化: 移除戰機上下移動短音效，避免干擾旋律與碰撞音效判定。
   * - 修復: 確保玩家主動按鍵移動撞上子彈時完整觸發 Game Over 畫面與死亡旋律。
   * - 優化: 移除 Game_Reset() 多餘全黑清除以消除重置閃爍、修復解除暫停瞬間跳格，並減少七段顯示器重複除法運算。
+  *
+  * v3.0 (攻防系統與點矩陣彈夾實作)
+  * - 新增: 8x8 點矩陣彈夾系統，每存活 10 秒累積 1 顆子彈（由下至上點亮中間四排，上限 8 顆）。
+  * - 新增: 旋轉編碼器按鍵 (SW5 / PB7) 發射我方能量彈（生成於 x=1，每 0.5 秒向右推進 x+1）並播放射擊音效。
+  * - 新增: 雙向子彈防穿模抵消機制（相鄰與相向子彈皆可精準互相抵消）。
+  * - 新增: 30 秒後動態難度切換（存活 > 30 秒且彈夾有子彈時，敵方每波生成 2~5 顆；無子彈時維持 2~4 顆）。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -78,10 +84,12 @@ typedef enum {
 /* --- 全域變數 --- */
 volatile GameState game_state = STATE_READY;
 
-uint8_t bullet_grid[7][5] = {0}; // 7x5 網格：0=無子彈, 1=敵方子彈
+uint8_t bullet_grid[7][5] = {0}; // 7x5 網格：0=無子彈, 1=敵方子彈, 2=我方子彈
 uint8_t player_y = 2;            // 我方戰機初始在 (0, 2)
 
 uint16_t survival_score = 0;     // 存活時間（秒）
+uint8_t ammo_count = 0;          // 彈夾子彈數量 (0 ~ 8 顆)
+uint8_t ammo_charge_sec = 0;     // 彈藥充能計秒器 (滿 10 秒 +1 顆)
 bool seg_blink_on = true;        // Game Over 閃爍開關
 
 /* Timer 中斷產生的時間旗標 */
@@ -89,12 +97,14 @@ volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
 volatile uint32_t ms_tick = 0;         // 供遊戲計時用的 1ms 計數器
 uint32_t tick_last_500ms = 0;          // 500ms 節拍基準時間
 
-/* 定義棋盤格背景深色 */
+/* 定義顏色 */
 #define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
+#define COLOR_PLAYER_CYAN 0x057F
 
-/* --- 七段顯示器相關變數 --- */
+/* --- 七段顯示器與點矩陣相關變數 --- */
 const uint8_t seg7_table[] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x00 }; // 0~9, 全暗(10)
 uint8_t seg7_data[4] = { 10, 10, 10, 0 }; // 存放要顯示的四個數字 (預設顯示 0)
+uint8_t dot_matrix_data[8] = { 0 };       // 8x8 點矩陣顯示緩衝區 (彈夾顯示)
 
 /* --- 音符頻率定義 (Hz) --- */
 #define NOTE_REST 0
@@ -109,6 +119,7 @@ uint8_t seg7_data[4] = { 10, 10, 10, 0 }; // 存放要顯示的四個數字 (預
 #define NOTE_E5   659
 #define NOTE_G5   784
 #define NOTE_C6   1047
+#define NOTE_E6   1319
 
 /* --- 音效系統結構與編號 --- */
 typedef struct {
@@ -119,6 +130,7 @@ typedef struct {
 typedef enum {
     SFX_NONE = 0,
     SFX_BOOT,       // 開機音效
+    SFX_SHOOT,      // 我方發射子彈音效
     SFX_GAMEOVER    // Super Mario Game Over 音效
 } SoundID_t;
 
@@ -130,7 +142,13 @@ static const Note_t MELODY_BOOT[] = {
     {NOTE_C6, 180}
 };
 
-/* 2. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
+/* 2. 我方發射子彈音效：短促雷射雙音 (總長 70ms，不干擾其他操作) */
+static const Note_t MELODY_SHOOT[] = {
+    {NOTE_E6, 30},
+    {NOTE_G5, 40}
+};
+
+/* 3. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
 static const Note_t MELODY_GAMEOVER[] = {
     {NOTE_C5,  150}, {NOTE_REST, 30},
     {NOTE_G4,  150}, {NOTE_REST, 30},
@@ -157,6 +175,7 @@ static void MX_TIM21_Init(void);
 /* USER CODE BEGIN PFP */
 void Display_Output(void);
 void Update_Score_Display(uint16_t score);
+void Update_Ammo_Matrix(uint8_t ammo);
 void Buzzer_Play(uint32_t freq);
 void Sound_Play(SoundID_t sfx_id);
 void Sound_Update(void);
@@ -177,6 +196,21 @@ void Sound_Update(void);
 #define GET_PX(gx) ((gx) * CELL_W)
 #define GET_PY(gy) ((gy) * CELL_H)
 
+/* --- 點矩陣彈夾更新函式 (由下至上點亮中間四排: 0x3C = 0011 1100) --- */
+void Update_Ammo_Matrix(uint8_t ammo) {
+    if (ammo > 8) ammo = 8;
+
+    for (uint8_t row = 0; row < 8; row++) {
+        // row=7 為最底排，row=0 為最頂排
+        // 當 row >= (8 - ammo) 時點亮中間四顆 LED
+        if (row >= (8 - ammo)) {
+            dot_matrix_data[row] = 0x3C;
+        } else {
+            dot_matrix_data[row] = 0x00;
+        }
+    }
+}
+
 /* --- 繪圖函式實作 --- */
 
 /* 繪製我方戰機（機頭朝右）- v2.3 精緻化造型 */
@@ -189,12 +223,12 @@ void LCD_Draw_Player(uint8_t gx, uint8_t gy) {
     ST7735_FillRectangleFast(px + 8, py + 2, 5, CELL_H - 4, ST7735_WHITE);
     ST7735_FillRectangleFast(px, mid_y - 5, 3, 10, ST7735_WHITE);
     // 2. 主機身（青藍色，橫向）
-    ST7735_FillRectangleFast(px + 2, mid_y - 3, CELL_W - 4, 6, 0x057F);
+    ST7735_FillRectangleFast(px + 2, mid_y - 3, CELL_W - 4, 6, COLOR_PLAYER_CYAN);
     // 3. 機頭尖端（白色）
     ST7735_FillRectangleFast(px + CELL_W - 4, mid_y - 1, 4, 2, ST7735_WHITE);
 }
 
-/* 繪製敵方戰機（起點改為 6, 1，機頭朝左，佔據 3 格）- v2.3 大型 Boss 造型 */
+/* 繪製敵方戰機（起點 6, 1，機頭朝左，佔據 3 格）- v2.3 大型 Boss 造型 */
 void LCD_Draw_Enemy(uint8_t gx, uint8_t gy) {
     uint16_t px = GET_PX(gx);
     uint16_t py = GET_PY(gy);
@@ -204,24 +238,34 @@ void LCD_Draw_Enemy(uint8_t gx, uint8_t gy) {
     ST7735_FillRectangleFast(px + 8, py + 11, 15, 2 * CELL_H + 4, ST7735_RED);
     // 2. 朝左雙炮管（紅色）
     ST7735_FillRectangleFast(px - 1, py + CELL_H, 9, 6, ST7735_RED);
-    ST7735_FillRectangleFast(px - 1, py + 2*CELL_H -5, 9, 6, ST7735_RED);
+    ST7735_FillRectangleFast(px - 1, py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
 
-    ST7735_FillRectangleFast(px + 2, py + CELL_H -9, 9, 4, ST7735_RED);
-    ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H +5, 9, 4, ST7735_RED);
+    ST7735_FillRectangleFast(px + 2, py + CELL_H - 9, 9, 4, ST7735_RED);
+    ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H + 5, 9, 4, ST7735_RED);
     // 3. 中央能量核心（亮黃色）
     ST7735_FillRectangleFast(px + 13, mid_y - 9, 10, 18, ST7735_YELLOW);
 }
 
-/* 繪製敵方子彈 */
-void LCD_Draw_Bullet(uint8_t gx, uint8_t gy) {
+/* 繪製敵方子彈（紅外框 + 黃內核） */
+void LCD_Draw_Enemy_Bullet(uint8_t gx, uint8_t gy) {
     uint16_t px = GET_PX(gx);
     uint16_t py = GET_PY(gy);
     uint16_t cx = px + (CELL_W / 2);
     uint16_t cy = py + (CELL_H / 2);
 
-    // 內外圈兩色相疊，紅外框 + 黃內核
     ST7735_FillRectangleFast(cx - 4, cy - 4, 8, 8, ST7735_RED);
     ST7735_FillRectangleFast(cx - 2, cy - 2, 4, 4, ST7735_YELLOW);
+}
+
+/* 繪製我方子彈（青藍外框 + 亮白內核橫向雷射彈） */
+void LCD_Draw_Player_Bullet(uint8_t gx, uint8_t gy) {
+    uint16_t px = GET_PX(gx);
+    uint16_t py = GET_PY(gy);
+    uint16_t cx = px + (CELL_W / 2);
+    uint16_t cy = py + (CELL_H / 2);
+
+    ST7735_FillRectangleFast(cx - 6, cy - 3, 12, 6, COLOR_PLAYER_CYAN);
+    ST7735_FillRectangleFast(cx - 4, cy - 1, 8, 2, ST7735_WHITE);
 }
 
 /* 繪製單一棋盤格背景底色 */
@@ -248,7 +292,7 @@ void LCD_Draw_Checkerboard(void) {
 void Draw_Ready_Screen(void) {
     LCD_Draw_Checkerboard();
     LCD_Draw_Player(0, 2);
-    LCD_Draw_Enemy(6, 1); // Boss 位於 (6,1)
+    LCD_Draw_Enemy(6, 1);
     ST7735_WriteString(17, 59, "PRESS SW1 TO START", Font_7x10, ST7735_WHITE, ST7735_BLACK);
 }
 
@@ -270,42 +314,82 @@ void Game_Reset(void) {
     }
     player_y = 2;
     survival_score = 0;
+    ammo_count = 0;
+    ammo_charge_sec = 0;
     tick_500ms_count = 0;
     seg_blink_on = true;
     tick_last_500ms = ms_tick;
 
     Update_Score_Display(survival_score);
+    Update_Ammo_Matrix(ammo_count);
 
     // 直接重繪棋盤格覆蓋全螢幕，避免先塗黑造成的畫面閃爍
     LCD_Draw_Checkerboard();
     LCD_Draw_Player(0, player_y);
-    LCD_Draw_Enemy(6, 1); // Boss 位於 (6,1)
+    LCD_Draw_Enemy(6, 1);
 }
 
-/* 生成一波新子彈 */
+/* 生成一波新子彈（依 survival_score 與 ammo_count 動態調整數量） */
 void Spawn_Bullet_Wave(void) {
-    uint8_t count = (rand() % 3) + 2; // 產生 2~4 顆
-    uint8_t spawned = 0;
+    uint8_t count;
 
+    if (survival_score > 30) {
+        if (ammo_count > 0) {
+            count = (rand() % 4) + 2; // 產生 2~5 顆
+        } else {
+            count = (rand() % 3) + 2; // 產生 2~4 顆
+        }
+    } else {
+        count = (rand() % 3) + 2;     // 產生 2~4 顆
+    }
+
+    uint8_t spawned = 0;
     while (spawned < count) {
         uint8_t rand_y = rand() % 5;
-        // 從 x=5 出現
+        // 從 x=5 出現；若該格剛好有我方子彈 (2)，直接抵消並消耗該次生成額度
         if (bullet_grid[5][rand_y] == 0) {
             bullet_grid[5][rand_y] = 1;
+            spawned++;
+        } else if (bullet_grid[5][rand_y] == 2) {
+            bullet_grid[5][rand_y] = 0;
             spawned++;
         }
     }
 }
 
-/* 子彈向左推進一格 */
+/* 雙方子彈推進與碰撞抵消（兩階段更新，徹底防止相向子彈擦身穿模） */
 void Update_Bullets(void) {
-    for (int x = 0; x < 5; x++) {
+    /* 第一階段：先推進我方子彈（向右 x+1，由右往左掃描 x=5 到 x=1） */
+    for (int x = 5; x >= 1; x--) {
         for (int y = 0; y < 5; y++) {
-            bullet_grid[x][y] = bullet_grid[x + 1][y];
+            if (bullet_grid[x][y] == 2) {
+                bullet_grid[x][y] = 0;
+                if (x < 5) {
+                    if (bullet_grid[x + 1][y] == 1) {
+                        // 撞上前方敵方子彈，互相抵消！
+                        bullet_grid[x + 1][y] = 0;
+                    } else {
+                        bullet_grid[x + 1][y] = 2;
+                    }
+                }
+                // 若 x == 5 繼續向右飛行則飛出戰場（或擊中敵機消失）
+            }
         }
     }
-    for (int y = 0; y < 5; y++) {
-        bullet_grid[5][y] = 0;
+
+    /* 第二階段：再推進敵方子彈（向左 x-1，由左往右掃描 x=1 到 x=5） */
+    for (int x = 1; x <= 5; x++) {
+        for (int y = 0; y < 5; y++) {
+            if (bullet_grid[x][y] == 1) {
+                bullet_grid[x][y] = 0;
+                if (bullet_grid[x - 1][y] == 2) {
+                    // 撞上剛剛飛過來的我方子彈，互相抵消！
+                    bullet_grid[x - 1][y] = 0;
+                } else {
+                    bullet_grid[x - 1][y] = 1;
+                }
+            }
+        }
     }
 }
 
@@ -327,6 +411,10 @@ void Sound_Play(SoundID_t sfx_id) {
         case SFX_BOOT:
             current_melody = MELODY_BOOT;
             melody_len = sizeof(MELODY_BOOT) / sizeof(Note_t);
+            break;
+        case SFX_SHOOT:
+            current_melody = MELODY_SHOOT;
+            melody_len = sizeof(MELODY_SHOOT) / sizeof(Note_t);
             break;
         case SFX_GAMEOVER:
             current_melody = MELODY_GAMEOVER;
@@ -385,7 +473,9 @@ void LCD_Render_Grid(void) {
 
             // 畫子彈
             if (bullet_grid[x][y] == 1) {
-                LCD_Draw_Bullet(x, y);
+                LCD_Draw_Enemy_Bullet(x, y);
+            } else if (bullet_grid[x][y] == 2) {
+                LCD_Draw_Player_Bullet(x, y);
             }
 
             // 畫玩家 (若在此格)
@@ -404,11 +494,13 @@ void Handle_Buttons(void) {
     static GPIO_PinState last_sw1_state = GPIO_PIN_SET;
     static GPIO_PinState last_sw2_state = GPIO_PIN_SET;
     static GPIO_PinState last_sw3_state = GPIO_PIN_SET;
+    static GPIO_PinState last_sw5_state = GPIO_PIN_SET; // 旋轉編碼器按鍵 (PB7)
 
     // 讀取當前按鍵狀態
     GPIO_PinState curr_sw1_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3);
     GPIO_PinState curr_sw2_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_4);
     GPIO_PinState curr_sw3_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_6);
+    GPIO_PinState curr_sw5_state = HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7);
 
     // 每 50ms 檢查一次按鍵狀態 (非阻塞式防彈跳)
     if (ms_tick - last_btn_time >= 50) {
@@ -457,6 +549,28 @@ void Handle_Buttons(void) {
         }
         last_sw3_state = curr_sw3_state;
 
+        /* === 處理旋轉編碼器按鍵 SW5 / PB7 (發射我方子彈) === */
+        if (game_state == STATE_PLAYING) {
+            if (last_sw5_state == GPIO_PIN_SET && curr_sw5_state == GPIO_PIN_RESET) {
+                if (ammo_count > 0) {
+                    ammo_count--;
+                    Update_Ammo_Matrix(ammo_count);
+                    Sound_Play(SFX_SHOOT);
+
+                    // 生成於我方戰機前方一格 (x=1, player_y)
+                    if (bullet_grid[1][player_y] == 1) {
+                        // 若前方一格剛好有敵方子彈，發射瞬間直接抵消！
+                        bullet_grid[1][player_y] = 0;
+                        LCD_Draw_Cell_Background(1, player_y);
+                    } else {
+                        bullet_grid[1][player_y] = 2;
+                        LCD_Draw_Player_Bullet(1, player_y);
+                    }
+                }
+            }
+        }
+        last_sw5_state = curr_sw5_state;
+
         // 更新檢查時間
         last_btn_time = ms_tick;
     }
@@ -497,9 +611,17 @@ void Display_Output(void) {
     HAL_GPIO_WritePin(GPIOC, GPIO_PIN_3, (scan_cnt & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 
     // Turn on Display Output
-    if (scan_cnt < 8) { // 點矩陣 (關閉)
-        // 保持全暗
-    } else {            // 七段顯示器
+    if (scan_cnt < 8) { // 8x8 點矩陣 (彈夾顯示)
+        uint8_t current_row = dot_matrix_data[scan_cnt];
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_row & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5,  (current_row & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6,  (current_row & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7,  (current_row & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8,  (current_row & 0x10) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9,  (current_row & 0x20) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, (current_row & 0x40) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, (current_row & 0x80) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    } else {            // 四位七段顯示器 (存活時間)
         uint8_t current_seg = seg7_table[seg7_data[scan_cnt - 8]];
         HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_seg & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
         HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5,  (current_seg & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -518,7 +640,7 @@ void Display_Output(void) {
 /* TIM6 中斷回呼函式 (每 1ms 觸發) */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     if (htim->Instance == TIM6) {
-        Display_Output(); // 負責刷新七段顯示器
+        Display_Output(); // 負責刷新點矩陣與七段顯示器
         ms_tick++;        // 遊戲計時器遞增
     }
 }
@@ -564,6 +686,7 @@ int main(void)
     Draw_Ready_Screen();
     game_state = STATE_READY;
     Update_Score_Display(0);
+    Update_Ammo_Matrix(0);
 
     // 啟動蜂鳴器 PWM 與 TIM6 中斷
     HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
@@ -592,10 +715,22 @@ int main(void)
 
                 Update_Bullets();
 
-                // 每 1.0 秒計分
+                // 每 1.0 秒計分與彈藥充能
                 if (tick_500ms_count % 2 == 0) {
                     if (survival_score < 9999) survival_score++;
                     Update_Score_Display(survival_score);
+
+                    // 每 10 秒儲存一顆子彈（上限 8 顆）
+                    if (ammo_count < 8) {
+                        ammo_charge_sec++;
+                        if (ammo_charge_sec >= 10) {
+                            ammo_charge_sec = 0;
+                            ammo_count++;
+                            Update_Ammo_Matrix(ammo_count);
+                        }
+                    } else {
+                        ammo_charge_sec = 0; // 已滿 8 顆時歸零充能計時
+                    }
                 }
 
                 // 每 1.5 秒生成一波新子彈
@@ -798,8 +933,8 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB3 PB4 PB6 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6;
+  /*Configure GPIO pins : PB3 PB4 PB6 PB7 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
@@ -815,7 +950,7 @@ void Error_Handler(void)
 }
 
 #ifdef  USE_FULL_ASSERT
-void assert_failed(uint8_t *file, uint32_t line)
+void assert_failed(uint8_t *file, uint8_t *line)
 {
 }
 #endif /* USE_FULL_ASSERT */
