@@ -33,8 +33,8 @@
   * v3.0 (攻防系統與點矩陣彈夾實作)
   * - 新增: 8x8 點矩陣彈夾系統，每存活 10 秒累積 1 顆子彈（由下至上點亮中間四排，上限 8 顆）。
   * - 新增: 旋轉編碼器按鍵 (SW5 / PB7) 發射我方能量彈（生成於 x=1，每 0.5 秒向右推進 x+1）並播放射擊音效。
-  * - 新增: 雙向子彈防穿模抵消機制（相鄰與相向子彈皆可精準互相抵消）。
-  * - 新增: 30 秒後動態難度切換（存活 > 30 秒且彈夾有子彈時，敵方每波生成 2~5 顆；無子彈時維持 2~4 顆）。
+  * - 新增: 雙向子彈防穿模抵消機制（相鄰與相向子彈皆可精準互相抵消，並正確清除越出 x=0 邊界之舊子彈）。
+  * - 新增: 30 秒後難度升級（存活 > 30 秒時，敵方每波固定生成 2~5 顆子彈，需善用庫存子彈抵消全滿彈幕）。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -196,18 +196,32 @@ void Sound_Update(void);
 #define GET_PX(gx) ((gx) * CELL_W)
 #define GET_PY(gy) ((gy) * CELL_H)
 
-/* --- 點矩陣彈夾更新函式 (由下至上點亮中間四排: 0x3C = 0011 1100) --- */
+/* --- 點矩陣彈夾更新函式 (由下至上點亮中間四排) --- */
 void Update_Ammo_Matrix(uint8_t ammo) {
     if (ammo > 8) ammo = 8;
 
-    for (uint8_t row = 0; row < 8; row++) {
-        // row=7 為最底排，row=0 為最頂排
-        // 當 row >= (8 - ammo) 時點亮中間四顆 LED
-        if (row >= (8 - ammo)) {
-            dot_matrix_data[row] = 0x3C;
-        } else {
-            dot_matrix_data[row] = 0x00;
-        }
+    for (uint8_t col = 2; col < 6; col++) {
+        // col=7 為最左排，col=0 為最右排
+    	switch (ammo) {
+    	case 0: dot_matrix_data[col] = 0x00;
+    			break;
+    	case 1: dot_matrix_data[col] = 0x80;
+    			break;
+    	case 2: dot_matrix_data[col] = 0xc0;
+    			break;
+    	case 3: dot_matrix_data[col] = 0xe0;
+    			break;
+    	case 4: dot_matrix_data[col] = 0xf0;
+    			break;
+    	case 5: dot_matrix_data[col] = 0xf8;
+    			break;
+    	case 6: dot_matrix_data[col] = 0xfc;
+    			break;
+    	case 7: dot_matrix_data[col] = 0xfe;
+    			break;
+    	case 8: dot_matrix_data[col] = 0xff;
+    			break;
+    	}
     }
 }
 
@@ -334,11 +348,7 @@ void Spawn_Bullet_Wave(void) {
     uint8_t count;
 
     if (survival_score > 30) {
-        if (ammo_count > 0) {
-            count = (rand() % 4) + 2; // 產生 2~5 顆
-        } else {
-            count = (rand() % 3) + 2; // 產生 2~4 顆
-        }
+        count = (rand() % 4) + 2; // 產生 2~5 顆
     } else {
         count = (rand() % 3) + 2;     // 產生 2~4 顆
     }
@@ -377,20 +387,24 @@ void Update_Bullets(void) {
         }
     }
 
-    /* 第二階段：再推進敵方子彈（向左 x-1，由左往右掃描 x=1 到 x=5） */
-    for (int x = 1; x <= 5; x++) {
-        for (int y = 0; y < 5; y++) {
-            if (bullet_grid[x][y] == 1) {
-                bullet_grid[x][y] = 0;
-                if (bullet_grid[x - 1][y] == 2) {
-                    // 撞上剛剛飛過來的我方子彈，互相抵消！
-                    bullet_grid[x - 1][y] = 0;
-                } else {
-                    bullet_grid[x - 1][y] = 1;
+    /* 第二階段：再推進敵方子彈（向左 x-1，由左往右掃描 x=0 到 x=5） */
+        for (int x = 0; x <= 5; x++) {
+            for (int y = 0; y < 5; y++) {
+                if (bullet_grid[x][y] == 1) {
+                    bullet_grid[x][y] = 0; // 先清除原本這格的子彈
+
+                    if (x > 0) {
+                        if (bullet_grid[x - 1][y] == 2) {
+                            // 撞上剛剛飛過來的我方子彈，互相抵消！
+                            bullet_grid[x - 1][y] = 0;
+                        } else {
+                            bullet_grid[x - 1][y] = 1;
+                        }
+                    }
+                    // 若 x == 0，代表子彈已經飛過戰機最左排，直接清除消失（不寫入 x-1）
                 }
             }
         }
-    }
 }
 
 /* 蜂鳴器控制函式 */
@@ -612,15 +626,15 @@ void Display_Output(void) {
 
     // Turn on Display Output
     if (scan_cnt < 8) { // 8x8 點矩陣 (彈夾顯示)
-        uint8_t current_row = dot_matrix_data[scan_cnt];
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_row & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5,  (current_row & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6,  (current_row & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7,  (current_row & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8,  (current_row & 0x10) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9,  (current_row & 0x20) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, (current_row & 0x40) ? GPIO_PIN_SET : GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, (current_row & 0x80) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        uint8_t current_col = dot_matrix_data[scan_cnt];
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_col & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_5,  (current_col & 0x02) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_6,  (current_col & 0x04) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_7,  (current_col & 0x08) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_8,  (current_col & 0x10) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_9,  (current_col & 0x20) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_10, (current_col & 0x40) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(GPIOC, GPIO_PIN_11, (current_col & 0x80) ? GPIO_PIN_SET : GPIO_PIN_RESET);
     } else {            // 四位七段顯示器 (存活時間)
         uint8_t current_seg = seg7_table[seg7_data[scan_cnt - 8]];
         HAL_GPIO_WritePin(GPIOC, GPIO_PIN_4,  (current_seg & 0x01) ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -811,6 +825,14 @@ void SystemClock_Config(void)
   */
 static void MX_SPI1_Init(void)
 {
+
+  /* USER CODE BEGIN SPI1_Init 0 */
+
+  /* USER CODE END SPI1_Init 0 */
+
+  /* USER CODE BEGIN SPI1_Init 1 */
+
+  /* USER CODE END SPI1_Init 1 */
   /* SPI1 parameter configuration*/
   hspi1.Instance = SPI1;
   hspi1.Init.Mode = SPI_MODE_MASTER;
@@ -828,6 +850,10 @@ static void MX_SPI1_Init(void)
   {
     Error_Handler();
   }
+  /* USER CODE BEGIN SPI1_Init 2 */
+
+  /* USER CODE END SPI1_Init 2 */
+
 }
 
 /**
@@ -837,8 +863,16 @@ static void MX_SPI1_Init(void)
   */
 static void MX_TIM6_Init(void)
 {
+
+  /* USER CODE BEGIN TIM6_Init 0 */
+
+  /* USER CODE END TIM6_Init 0 */
+
   TIM_MasterConfigTypeDef sMasterConfig = {0};
 
+  /* USER CODE BEGIN TIM6_Init 1 */
+
+  /* USER CODE END TIM6_Init 1 */
   htim6.Instance = TIM6;
   htim6.Init.Prescaler = 32-1;
   htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -854,6 +888,10 @@ static void MX_TIM6_Init(void)
   {
     Error_Handler();
   }
+  /* USER CODE BEGIN TIM6_Init 2 */
+
+  /* USER CODE END TIM6_Init 2 */
+
 }
 
 /**
@@ -863,9 +901,17 @@ static void MX_TIM6_Init(void)
   */
 static void MX_TIM21_Init(void)
 {
+
+  /* USER CODE BEGIN TIM21_Init 0 */
+
+  /* USER CODE END TIM21_Init 0 */
+
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
+  /* USER CODE BEGIN TIM21_Init 1 */
+
+  /* USER CODE END TIM21_Init 1 */
   htim21.Instance = TIM21;
   htim21.Init.Prescaler = 32-1;
   htim21.Init.CounterMode = TIM_COUNTERMODE_UP;
@@ -890,7 +936,11 @@ static void MX_TIM21_Init(void)
   {
     Error_Handler();
   }
+  /* USER CODE BEGIN TIM21_Init 2 */
+
+  /* USER CODE END TIM21_Init 2 */
   HAL_TIM_MspPostInit(&htim21);
+
 }
 
 /**
@@ -941,16 +991,38 @@ static void MX_GPIO_Init(void)
 
 }
 
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
 void Error_Handler(void)
 {
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
   while (1)
   {
   }
+  /* USER CODE END Error_Handler_Debug */
 }
 
 #ifdef  USE_FULL_ASSERT
-void assert_failed(uint8_t *file, uint8_t *line)
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
 {
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
