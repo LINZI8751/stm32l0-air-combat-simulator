@@ -42,6 +42,12 @@
   * - 新增: 消耗 4 顆子彈釋放橫跨 y=0~4 的藍色能量衝擊波（由 x=1 每 0.2 秒推一格至 x=6）並播放高頻能量音效。
   * - 新增: 衝擊波擊中敵機後清除全屏子彈並分三階段破壞敵機外觀，累積擊中 3 次後敵機完全消失並進入勝利狀態。
   * - 新增: 勝利結算畫面（中央顯示 "YOU WIN!!!"）、Super Mario 通關旋律 (SFX_VICTORY) 與七段顯示器分數閃爍。
+  *
+  * v4.1 (大招節奏平衡、全滿彈幕上限與失敗音效升級)
+  * - 調整: 旋轉編碼器發動大招門檻由 3 格下調為 2 格 (ULT_TRIGGER_DETENTS = 2)，提升觸發靈敏度。
+  * - 調整: 大招充能門檻與消耗子彈由 4 顆下調為 3 顆 (ULT_AMMO_COST = 3)，並將點矩陣閃爍週期微調為 500ms。
+  * - 新增: 全滿彈幕防鎖死機制，存活超過 30 秒後敵方 5 顆全滿子彈最多連續出現 2 排，不會連續出現第 3 排。
+  * - 優化: 將 Game Over 音效替換為經典 Super Mario Bros.「馬力歐死掉 (Player Down)」旋律並調高八度以適配無源蜂鳴器。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -91,10 +97,10 @@ typedef enum {
 
 /* --- 大招與旋轉編碼器參數定義 --- */
 #define ENC_STEPS_PER_DETENT  4    // 正交編碼器每轉一格的狀態變化數（標準 EC11 為 4）
-#define ULT_TRIGGER_DETENTS   3    // 需同方向轉動 3 格以上才發動大招（防止誤觸）
-#define ULT_AMMO_COST         4    // 發動大招固定消耗 4 顆子彈
+#define ULT_TRIGGER_DETENTS   2    // 需同方向轉動 2 格以上才發動大招（防止誤觸）
+#define ULT_AMMO_COST         3    // 發動大招固定消耗 3 顆子彈
 #define ULT_STEP_MS           200  // 衝擊波每 0.2 秒向右推進一格
-#define ULT_LED_BLINK_MS      250  // 點矩陣左右兩排大招就緒閃爍週期
+#define ULT_LED_BLINK_MS      500  // 點矩陣左右兩排大招就緒閃爍週期
 #define ULT_ENC_TIMEOUT_MS    1000 // 超過 1 秒未繼續轉動則重置累計格數
 #define ENEMY_MAX_HITS        3    // 敵機承受 3 次大招後完全擊毀
 
@@ -107,6 +113,7 @@ uint8_t player_y = 2;            // 我方戰機初始在 (0, 2)
 uint16_t survival_score = 0;     // 存活時間（秒）
 uint8_t ammo_count = 0;          // 彈夾子彈數量 (0 ~ 8 顆)
 uint8_t ammo_charge_sec = 0;     // 彈藥充能計秒器 (滿 7 秒 +1 顆)
+uint8_t consecutive_full_waves = 0; // 連續生成 5 顆全滿敵方子彈的排數（上限 2 排）
 bool seg_blink_on = true;        // Game Over / Victory 七段顯示器閃爍開關
 
 /* 大招與敵機破損狀態變數 */
@@ -157,7 +164,9 @@ uint8_t dot_matrix_data[8] = { 0 };       // 8x8 點矩陣顯示緩衝區 (彈�
 #define NOTE_G5   784
 #define NOTE_GS5  831  // Ab5
 #define NOTE_AS5  932  // Bb5
+#define NOTE_B5   988
 #define NOTE_C6   1047
+#define NOTE_CS6  1109 // Db6
 #define NOTE_D6   1175
 #define NOTE_DS6  1245 // Eb6
 #define NOTE_E6   1319
@@ -205,14 +214,23 @@ static const Note_t MELODY_ULTIMATE[] = {
     {NOTE_C7,  40}, {NOTE_E7,  40}, {NOTE_G7, 160}
 };
 
-/* 4. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
+/* 4. Game Over 音效：還原 Super Mario Bros. 經典死亡/失敗旋律 (Player Down，總長約 2.5s) */
 static const Note_t MELODY_GAMEOVER[] = {
-    {NOTE_C5,  150}, {NOTE_REST, 30},
-    {NOTE_G4,  150}, {NOTE_REST, 30},
-    {NOTE_E4,  200}, {NOTE_REST, 20},
-    {NOTE_A4,  130}, {NOTE_B4,  130}, {NOTE_A4,  130},
-    {NOTE_GS4, 140}, {NOTE_AS4, 140}, {NOTE_GS4, 140},
-    {NOTE_G4,  120}, {NOTE_F4,  120}, {NOTE_G4,  450}
+    // 撞擊瞬間短促上滑音 + 戲劇性停頓
+    {NOTE_C6,   40}, {NOTE_CS6,  40}, {NOTE_D6,   55}, {NOTE_REST, 280},
+    // 開頭「登-登！（停）登-」(4 個八分音符 = 580ms)
+    {NOTE_B5,  115}, {NOTE_REST, 30},
+    {NOTE_F6,  115}, {NOTE_REST, 175},
+    {NOTE_F6,  115}, {NOTE_REST, 30},
+    // 經典三連音下行「登-登-登-」(3 連音 = 585ms)
+    {NOTE_F6,  165}, {NOTE_REST, 30},
+    {NOTE_E6,  165}, {NOTE_REST, 30},
+    {NOTE_D6,  165}, {NOTE_REST, 30},
+    // 結尾落底「登-登！（停）登-登！」
+    {NOTE_C6,  115}, {NOTE_REST, 30},
+    {NOTE_E5,  115}, {NOTE_REST, 175},
+    {NOTE_E5,  115}, {NOTE_REST, 30},
+    {NOTE_C5,  320}
 };
 
 /* 5. Victory 音效：還原 Super Mario Bros. Stage Clear 經典通關旋律 (總長約 4.3s) */
@@ -306,7 +324,7 @@ void Update_Ammo_Matrix(uint8_t ammo) {
     dot_matrix_data[1] = 0x00;
     dot_matrix_data[6] = 0x00;
 
-    // 最外層左右兩排 (col=7 為最左排、col=0 為最右排)：子彈 >= 4 顆且未在釋放大招時閃爍提示
+    // 最外層左右兩排 (col=7 為最左排、col=0 為最右排)：子彈 >= 3 顆且未在釋放大招時閃爍提示
     uint8_t side_pattern = 0x00;
     if (game_state == STATE_PLAYING && ammo >= ULT_AMMO_COST && !ult_active && ult_led_blink_on) {
         side_pattern = 0xFF;
@@ -481,6 +499,7 @@ void Game_Reset(void) {
     survival_score = 0;
     ammo_count = 0;
     ammo_charge_sec = 0;
+    consecutive_full_waves = 0;
     enemy_damage = 0;
     ult_active = false;
     ult_x = 1;
@@ -508,14 +527,25 @@ void Game_Reset(void) {
     LCD_Draw_Enemy(6, 1);
 }
 
-/* 生成一波新子彈（依 survival_score 與 ammo_count 動態調整數量） */
+/* 生成一波新子彈（依 survival_score 動態調整數量，且 5 顆全滿彈幕最多連續 2 排） */
 void Spawn_Bullet_Wave(void) {
     uint8_t count;
 
     if (survival_score > 30) {
-        count = (rand() % 4) + 2; // 產生 2~5 顆
+        if (consecutive_full_waves >= 2) {
+            // 已連續生成 2 排 5 顆子彈，本波限制為 2~4 顆，避免出現連續第 3 排
+            count = (rand() % 3) + 2; // 產生 2~4 顆
+        } else {
+            count = (rand() % 4) + 2; // 產生 2~5 顆
+        }
     } else {
         count = (rand() % 3) + 2;     // 產生 2~4 顆
+    }
+
+    if (count == 5) {
+        consecutive_full_waves++;
+    } else {
+        consecutive_full_waves = 0;
     }
 
     uint8_t spawned = 0;
@@ -728,7 +758,7 @@ static void Encoder_Read_ISR(void) {
     }
 }
 
-/* 觸發大招：固定扣除 4 顆子彈、播放高頻音效並於 x=1 生成藍色衝擊波 */
+/* 觸發大招：固定扣除 3 顆子彈、播放高頻音效並於 x=1 生成藍色衝擊波 */
 void Trigger_Ultimate(void) {
     if (ammo_count < ULT_AMMO_COST || ult_active) return;
 
@@ -750,14 +780,14 @@ void Trigger_Ultimate(void) {
     LCD_Draw_Shockwave(1);
 }
 
-/* 主迴圈輪詢編碼器累積格數：左或右轉達 3 格以上即發動大招 */
+/* 主迴圈輪詢編碼器累積格數：左或右轉達 2 格以上即發動大招 */
 void Handle_Rotary_Encoder(void) {
     __disable_irq();
     int8_t delta = enc_detent_delta;
     enc_detent_delta = 0;
     __enable_irq();
 
-    // 僅在遊戲進行中、子彈 >= 4 且無大招飛行時累計旋轉格數
+    // 僅在遊戲進行中、子彈 >= 3 且無大招飛行時累計旋轉格數
     if (game_state != STATE_PLAYING || ammo_count < ULT_AMMO_COST || ult_active) {
         ult_enc_detents = 0;
         return;
@@ -819,7 +849,7 @@ void Update_Ultimate(void) {
             }
             LCD_Draw_Enemy_Area();
 
-            // 若大招結束後仍有 >= 4 顆子彈，恢復點矩陣左右兩排閃爍提示
+            // 若大招結束後仍有 >= 3 顆子彈，恢復點矩陣左右兩排閃爍提示
             if (enemy_damage >= ENEMY_MAX_HITS) {
                 game_state = STATE_VICTORY;
                 seg_blink_on = true;
@@ -1079,7 +1109,7 @@ int main(void)
         /* --- 藍色衝擊波推進 (每 0.2 秒一格) --- */
         Update_Ultimate();
 
-        /* --- 大招充能完成提示：點矩陣最外層左右兩排閃爍 (每 250ms) --- */
+        /* --- 大招充能完成提示：點矩陣最外層左右兩排閃爍 (每 500ms) --- */
         if (game_state == STATE_PLAYING && ammo_count >= ULT_AMMO_COST && !ult_active) {
             if (ms_tick - ult_led_last_blink_ms >= ULT_LED_BLINK_MS) {
                 ult_led_last_blink_ms = ms_tick;
