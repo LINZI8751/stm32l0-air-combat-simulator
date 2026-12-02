@@ -35,6 +35,13 @@
   * - 新增: 旋轉編碼器按鍵 (SW5 / PB7) 發射我方能量彈（生成於 x=1，每 0.5 秒向右推進 x+1）並播放射擊音效。
   * - 新增: 雙向子彈防穿模抵消機制（相鄰與相向子彈皆可精準互相抵消，並正確清除越出 x=0 邊界之舊子彈）。
   * - 新增: 30 秒後難度升級（存活 > 30 秒時，敵方每波固定生成 2~5 顆子彈，需善用庫存子彈抵消全滿彈幕）。
+  *
+  * v4.0 (大招衝擊波、旋轉編碼器正交解碼與 Boss 擊破勝利系統)
+  * - 新增: PB14 / PB15 旋轉編碼器 A/B 相輸入與 TIM6 1ms 中斷正交解碼（轉動左或右達 3 格以上防誤觸發動）。
+  * - 新增: 大招充能提示，子彈累積至 4 顆以上時點矩陣最外層左右兩排 (col 0、col 7) 自動閃爍。
+  * - 新增: 消耗 4 顆子彈釋放橫跨 y=0~4 的藍色能量衝擊波（由 x=1 每 0.2 秒推一格至 x=6）並播放高頻能量音效。
+  * - 新增: 衝擊波擊中敵機後清除全屏子彈並分三階段破壞敵機外觀，累積擊中 3 次後敵機完全消失並進入勝利狀態。
+  * - 新增: 勝利結算畫面（中央顯示 "YOU WIN!!!"）、Super Mario 通關旋律 (SFX_VICTORY) 與七段顯示器分數閃爍。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -78,8 +85,18 @@ typedef enum {
     STATE_READY,     // 開機待機（等待 SW1 開始）
     STATE_PLAYING,   // 遊戲進行中
     STATE_PAUSED,    // 遊戲暫停（按下 SW1 切換）
-    STATE_GAMEOVER   // 被擊中結束
+    STATE_GAMEOVER,  // 被擊中結束
+    STATE_VICTORY    // 擊毀敵機勝利
 } GameState;
+
+/* --- 大招與旋轉編碼器參數定義 --- */
+#define ENC_STEPS_PER_DETENT  4    // 正交編碼器每轉一格的狀態變化數（標準 EC11 為 4）
+#define ULT_TRIGGER_DETENTS   3    // 需同方向轉動 3 格以上才發動大招（防止誤觸）
+#define ULT_AMMO_COST         4    // 發動大招固定消耗 4 顆子彈
+#define ULT_STEP_MS           200  // 衝擊波每 0.2 秒向右推進一格
+#define ULT_LED_BLINK_MS      250  // 點矩陣左右兩排大招就緒閃爍週期
+#define ULT_ENC_TIMEOUT_MS    1000 // 超過 1 秒未繼續轉動則重置累計格數
+#define ENEMY_MAX_HITS        3    // 敵機承受 3 次大招後完全擊毀
 
 /* --- 全域變數 --- */
 volatile GameState game_state = STATE_READY;
@@ -89,8 +106,23 @@ uint8_t player_y = 2;            // 我方戰機初始在 (0, 2)
 
 uint16_t survival_score = 0;     // 存活時間（秒）
 uint8_t ammo_count = 0;          // 彈夾子彈數量 (0 ~ 8 顆)
-uint8_t ammo_charge_sec = 0;     // 彈藥充能計秒器 (滿 10 秒 +1 顆)
-bool seg_blink_on = true;        // Game Over 閃爍開關
+uint8_t ammo_charge_sec = 0;     // 彈藥充能計秒器 (滿 7 秒 +1 顆)
+bool seg_blink_on = true;        // Game Over / Victory 七段顯示器閃爍開關
+
+/* 大招與敵機破損狀態變數 */
+bool ult_active = false;          // 藍色衝擊波是否正在推進中
+uint8_t ult_x = 1;                // 衝擊波當前 X 座標 (1 ~ 5)
+uint32_t ult_last_step_ms = 0;    // 衝擊波上次移動的時間基準
+uint8_t enemy_damage = 0;         // 敵機受損次數 (0=完好, 1=輕損, 2=重損, 3=擊毀)
+bool ult_led_blink_on = false;    // 點矩陣最外層左右兩排閃爍狀態
+uint32_t ult_led_last_blink_ms = 0;
+
+/* 旋轉編碼器正交解碼變數 (PB14 / PB15) */
+static uint8_t enc_prev_state = 0x03;
+static int8_t  enc_quad_accum = 0;
+volatile int8_t enc_detent_delta = 0; // TIM6 ISR 寫入、主迴圈讀取並清零
+int16_t  ult_enc_detents = 0;         // 主迴圈累計有效轉動格數（正負代表左右方向）
+uint32_t ult_enc_last_move_ms = 0;    // 上次偵測到編碼器轉動的時間
 
 /* Timer 中斷產生的時間旗標 */
 volatile uint8_t tick_500ms_count = 0; // 計算 1.0s (2次) 與 1.5s (3次)
@@ -98,8 +130,10 @@ volatile uint32_t ms_tick = 0;         // 供遊戲計時用的 1ms 計數器
 uint32_t tick_last_500ms = 0;          // 500ms 節拍基準時間
 
 /* 定義顏色 */
-#define COLOR_DARK_GRAY ST7735_COLOR565(64, 64, 64)
+#define COLOR_DARK_GRAY   ST7735_COLOR565(64, 64, 64)
 #define COLOR_PLAYER_CYAN 0x057F
+#define COLOR_DARK_RED    ST7735_COLOR565(135, 16, 16)
+#define COLOR_ORANGE      ST7735_COLOR565(255, 128, 0)
 
 /* --- 七段顯示器與點矩陣相關變數 --- */
 const uint8_t seg7_table[] = { 0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F, 0x00 }; // 0~9, 全暗(10)
@@ -116,10 +150,24 @@ uint8_t dot_matrix_data[8] = { 0 };       // 8x8 點矩陣顯示緩衝區 (彈�
 #define NOTE_AS4  466  // Bb4
 #define NOTE_B4   494
 #define NOTE_C5   523
+#define NOTE_D5   587
+#define NOTE_DS5  622  // Eb5
 #define NOTE_E5   659
+#define NOTE_F5   698
 #define NOTE_G5   784
+#define NOTE_GS5  831  // Ab5
+#define NOTE_AS5  932  // Bb5
 #define NOTE_C6   1047
+#define NOTE_D6   1175
+#define NOTE_DS6  1245 // Eb6
 #define NOTE_E6   1319
+#define NOTE_F6   1397
+#define NOTE_G6   1568
+#define NOTE_GS6  1661 // Ab6
+#define NOTE_AS6  1865 // Bb6
+#define NOTE_C7   2093
+#define NOTE_E7   2637
+#define NOTE_G7   3136
 
 /* --- 音效系統結構與編號 --- */
 typedef struct {
@@ -131,7 +179,9 @@ typedef enum {
     SFX_NONE = 0,
     SFX_BOOT,       // 開機音效
     SFX_SHOOT,      // 我方發射子彈音效
-    SFX_GAMEOVER    // Super Mario Game Over 音效
+    SFX_ULTIMATE,   // 大招高頻衝擊波音效
+    SFX_GAMEOVER,   // Super Mario Game Over 音效
+    SFX_VICTORY     // Super Mario 通關勝利音效
 } SoundID_t;
 
 /* 1. 開機音效：8-bit 街機上行琶音 (總長約 450ms) */
@@ -148,7 +198,14 @@ static const Note_t MELODY_SHOOT[] = {
     {NOTE_G5, 40}
 };
 
-/* 3. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
+/* 3. 大招衝擊波音效：高頻能量蓄力與釋放掃頻 (1568Hz ~ 3136Hz，總長約 580ms) */
+static const Note_t MELODY_ULTIMATE[] = {
+    {NOTE_G6,  35}, {NOTE_C7,  35}, {NOTE_E7,  40}, {NOTE_G7,  50},
+    {NOTE_E7,  35}, {NOTE_G7,  50}, {NOTE_E7,  35}, {NOTE_G7,  60},
+    {NOTE_C7,  40}, {NOTE_E7,  40}, {NOTE_G7, 160}
+};
+
+/* 4. Game Over 音效：還原 Super Mario 經典旋律 (總長約 2.1s) */
 static const Note_t MELODY_GAMEOVER[] = {
     {NOTE_C5,  150}, {NOTE_REST, 30},
     {NOTE_G4,  150}, {NOTE_REST, 30},
@@ -156,6 +213,26 @@ static const Note_t MELODY_GAMEOVER[] = {
     {NOTE_A4,  130}, {NOTE_B4,  130}, {NOTE_A4,  130},
     {NOTE_GS4, 140}, {NOTE_AS4, 140}, {NOTE_GS4, 140},
     {NOTE_G4,  120}, {NOTE_F4,  120}, {NOTE_G4,  450}
+};
+
+/* 5. Victory 音效：還原 Super Mario Bros. Stage Clear 經典通關旋律 (總長約 4.3s) */
+static const Note_t MELODY_VICTORY[] = {
+    // 第一句 (C 大調上行琶音)
+    {NOTE_G4,  100}, {NOTE_C5,  100}, {NOTE_E5,  100},
+    {NOTE_G5,  100}, {NOTE_C6,  100}, {NOTE_E6,  100},
+    {NOTE_G6,  300}, {NOTE_REST, 30}, {NOTE_E6,  270}, {NOTE_REST, 30},
+    // 第二句 (Ab 大調上行琶音)
+    {NOTE_GS4, 100}, {NOTE_C5,  100}, {NOTE_DS5, 100},
+    {NOTE_GS5, 100}, {NOTE_C6,  100}, {NOTE_DS6, 100},
+    {NOTE_GS6, 300}, {NOTE_REST, 30}, {NOTE_DS6, 270}, {NOTE_REST, 30},
+    // 第三句 (Bb 大調上行琶音 -> C7 終止)
+    {NOTE_AS4, 100}, {NOTE_D5,  100}, {NOTE_F5,  100},
+    {NOTE_AS5, 100}, {NOTE_D6,  100}, {NOTE_F6,  100},
+    {NOTE_AS6, 300}, {NOTE_REST, 30},
+    {NOTE_AS6,  90}, {NOTE_REST, 20},
+    {NOTE_AS6,  90}, {NOTE_REST, 20},
+    {NOTE_AS6,  90}, {NOTE_REST, 20},
+    {NOTE_C7,  650}
 };
 
 /* 音效播放器狀態變數 */
@@ -179,6 +256,13 @@ void Update_Ammo_Matrix(uint8_t ammo);
 void Buzzer_Play(uint32_t freq);
 void Sound_Play(SoundID_t sfx_id);
 void Sound_Update(void);
+void Encoder_Init(void);
+void Handle_Rotary_Encoder(void);
+void Trigger_Ultimate(void);
+void Update_Ultimate(void);
+void LCD_Draw_Shockwave(uint8_t gx);
+void LCD_Draw_Enemy_Area(void);
+void Draw_Victory_Screen(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -196,33 +280,39 @@ void Sound_Update(void);
 #define GET_PX(gx) ((gx) * CELL_W)
 #define GET_PY(gy) ((gy) * CELL_H)
 
-/* --- 點矩陣彈夾更新函式 (由下至上點亮中間四排) --- */
+/* --- 點矩陣彈夾更新函式 (中間四排顯示彈藥，最外層左右兩排作為大招充能閃爍提示) --- */
 void Update_Ammo_Matrix(uint8_t ammo) {
     if (ammo > 8) ammo = 8;
 
-    for (uint8_t col = 2; col < 6; col++) {
-        // col=7 為最左排，col=0 為最右排
-    	switch (ammo) {
-    	case 0: dot_matrix_data[col] = 0x00;
-    			break;
-    	case 1: dot_matrix_data[col] = 0x80;
-    			break;
-    	case 2: dot_matrix_data[col] = 0xc0;
-    			break;
-    	case 3: dot_matrix_data[col] = 0xe0;
-    			break;
-    	case 4: dot_matrix_data[col] = 0xf0;
-    			break;
-    	case 5: dot_matrix_data[col] = 0xf8;
-    			break;
-    	case 6: dot_matrix_data[col] = 0xfc;
-    			break;
-    	case 7: dot_matrix_data[col] = 0xfe;
-    			break;
-    	case 8: dot_matrix_data[col] = 0xff;
-    			break;
-    	}
+    uint8_t ammo_pattern = 0x00;
+    switch (ammo) {
+        case 0: ammo_pattern = 0x00; break;
+        case 1: ammo_pattern = 0x80; break;
+        case 2: ammo_pattern = 0xC0; break;
+        case 3: ammo_pattern = 0xE0; break;
+        case 4: ammo_pattern = 0xF0; break;
+        case 5: ammo_pattern = 0xF8; break;
+        case 6: ammo_pattern = 0xFC; break;
+        case 7: ammo_pattern = 0xFE; break;
+        case 8: ammo_pattern = 0xFF; break;
     }
+
+    // 中間四排 (col=2~5) 顯示彈藥數量
+    for (uint8_t col = 2; col < 6; col++) {
+        dot_matrix_data[col] = ammo_pattern;
+    }
+
+    // 保留 col=1 與 col=6 作為暗格分隔，避免與中間彈夾混在一起
+    dot_matrix_data[1] = 0x00;
+    dot_matrix_data[6] = 0x00;
+
+    // 最外層左右兩排 (col=7 為最左排、col=0 為最右排)：子彈 >= 4 顆且未在釋放大招時閃爍提示
+    uint8_t side_pattern = 0x00;
+    if (game_state == STATE_PLAYING && ammo >= ULT_AMMO_COST && !ult_active && ult_led_blink_on) {
+        side_pattern = 0xFF;
+    }
+    dot_matrix_data[0] = side_pattern;
+    dot_matrix_data[7] = side_pattern;
 }
 
 /* --- 繪圖函式實作 --- */
@@ -242,22 +332,69 @@ void LCD_Draw_Player(uint8_t gx, uint8_t gy) {
     ST7735_FillRectangleFast(px + CELL_W - 4, mid_y - 1, 4, 2, ST7735_WHITE);
 }
 
-/* 繪製敵方戰機（起點 6, 1，機頭朝左，佔據 3 格）- v2.3 大型 Boss 造型 */
+/* 繪製敵方戰機（起點 6, 1，機頭朝左，佔據 3 格）- 依 enemy_damage 呈現 0~2 階破損造型，3 階完全消失 */
 void LCD_Draw_Enemy(uint8_t gx, uint8_t gy) {
+    if (enemy_damage >= ENEMY_MAX_HITS) {
+        return; // 被大招擊中 3 次後完全消失
+    }
+
     uint16_t px = GET_PX(gx);
     uint16_t py = GET_PY(gy);
     uint16_t mid_y = py + (3 * CELL_H / 2); // 取 3 格的中間點
 
-    // 1. 敵機厚重機翼（紅色）
-    ST7735_FillRectangleFast(px + 8, py + 11, 15, 2 * CELL_H + 4, ST7735_RED);
-    // 2. 朝左雙炮管（紅色）
-    ST7735_FillRectangleFast(px , py + CELL_H, 9, 6, ST7735_RED);
-    ST7735_FillRectangleFast(px , py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
+    if (enemy_damage == 0) {
+        // === 階段 0：完好無損的大型 Boss 造型 ===
+        // 1. 敵機厚重機翼（紅色）
+        ST7735_FillRectangleFast(px + 8, py + 11, 15, 2 * CELL_H + 4, ST7735_RED);
+        // 2. 朝左雙炮管（紅色）
+        ST7735_FillRectangleFast(px,     py + CELL_H,         9, 6, ST7735_RED);
+        ST7735_FillRectangleFast(px,     py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
+        ST7735_FillRectangleFast(px + 2, py + CELL_H - 9,     9, 4, ST7735_RED);
+        ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H + 5, 9, 4, ST7735_RED);
+        // 3. 中央能量核心（亮黃色）
+        ST7735_FillRectangleFast(px + 13, mid_y - 9, 10, 18, ST7735_YELLOW);
+    } else if (enemy_damage == 1) {
+        // === 階段 1：輕度破損（上方外砲斷裂、上翼出現爆裂缺口與焦痕） ===
+        // 1. 機翼主體（上方缺損一角）
+        ST7735_FillRectangleFast(px + 11, py + 14, 12, 12, ST7735_RED);
+        ST7735_FillRectangleFast(px + 8,  py + 26, 15, CELL_H + 15, ST7735_RED);
+        // 2. 剩餘砲管（上外砲已炸毀，上主砲縮短破損）
+        ST7735_FillRectangleFast(px + 3, py + CELL_H + 1,     6, 5, COLOR_DARK_RED);
+        ST7735_FillRectangleFast(px,     py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
+        ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H + 5, 9, 4, ST7735_RED);
+        // 3. 中央能量核心（出現裂痕與橘色火花）
+        ST7735_FillRectangleFast(px + 13, mid_y - 9, 10, 18, ST7735_YELLOW);
+        ST7735_FillRectangleFast(px + 14, mid_y - 5, 5,  3,  ST7735_BLACK);
+        ST7735_FillRectangleFast(px + 16, mid_y - 2, 4,  2,  COLOR_ORANGE);
+        // 4. 裝甲破洞與焦黑彈痕
+        ST7735_FillRectangleFast(px + 9,  py + 31, 4, 5, ST7735_BLACK);
+        ST7735_FillRectangleFast(px + 10, py + 53, 5, 3, COLOR_ORANGE);
+    } else {
+        // === 階段 2：重度破損（僅剩殘骸裝甲、單側斷砲與外露不穩定核心） ===
+        // 1. 殘破機體裝甲（暗紅與鮮紅殘塊）
+        ST7735_FillRectangleFast(px + 11, py + 22, 11, 16, COLOR_DARK_RED);
+        ST7735_FillRectangleFast(px + 9,  py + 38, 13, 19, ST7735_RED);
+        ST7735_FillRectangleFast(px + 13, py + 57, 9,  9,  COLOR_DARK_RED);
+        // 2. 僅存一截焦黑斷裂砲管
+        ST7735_FillRectangleFast(px + 4, py + 2 * CELL_H - 4, 5, 4, COLOR_DARK_RED);
+        // 3. 嚴重破裂的能量核心（半毀橘紅閃爍感）
+        ST7735_FillRectangleFast(px + 14, mid_y - 7, 8, 13, COLOR_ORANGE);
+        ST7735_FillRectangleFast(px + 16, mid_y - 3, 5, 6,  ST7735_YELLOW);
+        // 4. 多處大面積焦黑破口與火花
+        ST7735_FillRectangleFast(px + 10, py + 41, 5, 4, ST7735_BLACK);
+        ST7735_FillRectangleFast(px + 15, mid_y + 2, 5, 3, ST7735_BLACK);
+        ST7735_FillRectangleFast(px + 12, py + 25, 3, 3, COLOR_ORANGE);
+    }
+}
 
-    ST7735_FillRectangleFast(px + 2, py + CELL_H - 9, 9, 4, ST7735_RED);
-    ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H + 5, 9, 4, ST7735_RED);
-    // 3. 中央能量核心（亮黃色）
-    ST7735_FillRectangleFast(px + 13, mid_y - 9, 10, 18, ST7735_YELLOW);
+/* 繪製橫跨 y=0~4 的藍色能量衝擊波（大招特效） */
+void LCD_Draw_Shockwave(uint8_t gx) {
+    uint16_t px = GET_PX(gx);
+
+    // 外層深藍能量場 -> 中層青藍電漿波 -> 前緣亮白高能核心
+    ST7735_FillRectangleFast(px + 2,  0, CELL_W - 4,  LCD_H, ST7735_BLUE);
+    ST7735_FillRectangleFast(px + 6,  0, CELL_W - 10, LCD_H, COLOR_PLAYER_CYAN);
+    ST7735_FillRectangleFast(px + 11, 0, 5,           LCD_H, ST7735_WHITE);
 }
 
 /* 繪製敵方子彈（紅外框 + 黃內核） */
@@ -302,8 +439,17 @@ void LCD_Draw_Checkerboard(void) {
     }
 }
 
+/* 重繪敵機所在區域 (x=6, y=1~3) 的棋盤格背景與當前破損外觀 */
+void LCD_Draw_Enemy_Area(void) {
+    for (uint8_t y = 1; y <= 3; y++) {
+        LCD_Draw_Cell_Background(6, y);
+    }
+    LCD_Draw_Enemy(6, 1);
+}
+
 /* --- 遊戲畫面狀態提示 --- */
 void Draw_Ready_Screen(void) {
+    enemy_damage = 0;
     LCD_Draw_Checkerboard();
     LCD_Draw_Player(0, 2);
     LCD_Draw_Enemy(6, 1);
@@ -318,6 +464,11 @@ void Draw_GameOver_Screen(void) {
     ST7735_WriteString(31, 55, "GAME OVER", Font_11x18, ST7735_RED, ST7735_BLACK);
 }
 
+void Draw_Victory_Screen(void) {
+    // "YOU WIN!!!" 共 10 字元 * 11px = 110px，置中 x = (160 - 110) / 2 = 25, y = 55
+    ST7735_WriteString(25, 55, "YOU WIN!!!", Font_11x18, ST7735_YELLOW, ST7735_BLACK);
+}
+
 /* --- 遊戲邏輯與初始化 --- */
 
 void Game_Reset(void) {
@@ -330,9 +481,23 @@ void Game_Reset(void) {
     survival_score = 0;
     ammo_count = 0;
     ammo_charge_sec = 0;
+    enemy_damage = 0;
+    ult_active = false;
+    ult_x = 1;
+    ult_led_blink_on = false;
+    ult_enc_detents = 0;
     tick_500ms_count = 0;
     seg_blink_on = true;
+
+    __disable_irq();
+    enc_detent_delta = 0;
+    enc_quad_accum = 0;
+    __enable_irq();
+
     tick_last_500ms = ms_tick;
+    ult_last_step_ms = ms_tick;
+    ult_led_last_blink_ms = ms_tick;
+    ult_enc_last_move_ms = ms_tick;
 
     Update_Score_Display(survival_score);
     Update_Ammo_Matrix(ammo_count);
@@ -415,6 +580,9 @@ void Buzzer_Play(uint32_t freq) {
         // 時脈為 32MHz，PSC 為 31，計數頻率為 1MHz (1000000)
         uint32_t arr_val = (1000000 / freq) - 1;
         __HAL_TIM_SET_AUTORELOAD(&htim21, arr_val);                     // 設定音調
+        if (__HAL_TIM_GET_COUNTER(&htim21) > arr_val) {
+            __HAL_TIM_SET_COUNTER(&htim21, 0); // 避免由低頻切高頻時 CNT 溢位延遲
+        }
         __HAL_TIM_SET_COMPARE(&htim21, TIM_CHANNEL_1, (arr_val + 1) / 2); // 50% 音量
     }
 }
@@ -430,9 +598,17 @@ void Sound_Play(SoundID_t sfx_id) {
             current_melody = MELODY_SHOOT;
             melody_len = sizeof(MELODY_SHOOT) / sizeof(Note_t);
             break;
+        case SFX_ULTIMATE:
+            current_melody = MELODY_ULTIMATE;
+            melody_len = sizeof(MELODY_ULTIMATE) / sizeof(Note_t);
+            break;
         case SFX_GAMEOVER:
             current_melody = MELODY_GAMEOVER;
             melody_len = sizeof(MELODY_GAMEOVER) / sizeof(Note_t);
+            break;
+        case SFX_VICTORY:
+            current_melody = MELODY_VICTORY;
+            melody_len = sizeof(MELODY_VICTORY) / sizeof(Note_t);
             break;
         case SFX_NONE:
         default:
@@ -470,8 +646,11 @@ void Sound_Update(void) {
 void Check_Collision(void) {
     if (bullet_grid[0][player_y] == 1) {
         game_state = STATE_GAMEOVER;
+        ult_active = false;
+        ult_led_blink_on = false;
         seg_blink_on = true;
         Update_Score_Display(survival_score);
+        Update_Ammo_Matrix(ammo_count);
         Draw_GameOver_Screen();    // 顯示遊戲結束文字
         Sound_Play(SFX_GAMEOVER);  // 播放 Game Over 旋律
     }
@@ -480,6 +659,16 @@ void Check_Collision(void) {
 /* 網格畫面更新 (結合底層驅動) */
 void LCD_Render_Grid(void) {
     for (uint8_t x = 0; x < 6; x++) { // 不重畫敵機所在的 x=6
+        if (ult_active && x == ult_x) {
+            // 衝擊波所在的整排：清除該排子彈並重繪背景邊緣 + 衝擊波
+            for (uint8_t y = 0; y < 5; y++) {
+                bullet_grid[x][y] = 0;
+                LCD_Draw_Cell_Background(x, y);
+            }
+            LCD_Draw_Shockwave(x);
+            continue;
+        }
+
         for (uint8_t y = 0; y < 5; y++) {
 
             // 清空該格時，畫回原本的棋盤格底色
@@ -495,6 +684,155 @@ void LCD_Render_Grid(void) {
             // 畫玩家 (若在此格)
             if (x == 0 && y == player_y) {
                 LCD_Draw_Player(0, player_y);
+            }
+        }
+    }
+}
+
+/* --- 旋轉編碼器正交解碼與大招控制 --- */
+
+/* 初始化旋轉編碼器目前 A/B 相電位 (PB14 / PB15) */
+void Encoder_Init(void) {
+    uint8_t a = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14) == GPIO_PIN_SET) ? 1 : 0;
+    uint8_t b = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_15) == GPIO_PIN_SET) ? 1 : 0;
+    enc_prev_state = (a << 1) | b;
+    enc_quad_accum = 0;
+    enc_detent_delta = 0;
+}
+
+/* 於 TIM6 1ms 中斷內執行格雷碼狀態機解碼，天然抑制機械彈跳 */
+static void Encoder_Read_ISR(void) {
+    static const int8_t enc_table[16] = {
+         0, -1,  1,  0,
+         1,  0,  0, -1,
+        -1,  0,  0,  1,
+         0,  1, -1,  0
+    };
+
+    uint8_t a = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_14) == GPIO_PIN_SET) ? 1 : 0;
+    uint8_t b = (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_15) == GPIO_PIN_SET) ? 1 : 0;
+    uint8_t curr_state = (a << 1) | b;
+    uint8_t idx = (enc_prev_state << 2) | curr_state;
+    int8_t step = enc_table[idx];
+    enc_prev_state = curr_state;
+
+    if (step != 0) {
+        enc_quad_accum += step;
+        if (enc_quad_accum >= ENC_STEPS_PER_DETENT) {
+            enc_quad_accum -= ENC_STEPS_PER_DETENT;
+            if (enc_detent_delta < 120) enc_detent_delta++;
+        } else if (enc_quad_accum <= -ENC_STEPS_PER_DETENT) {
+            enc_quad_accum += ENC_STEPS_PER_DETENT;
+            if (enc_detent_delta > -120) enc_detent_delta--;
+        }
+    }
+}
+
+/* 觸發大招：固定扣除 4 顆子彈、播放高頻音效並於 x=1 生成藍色衝擊波 */
+void Trigger_Ultimate(void) {
+    if (ammo_count < ULT_AMMO_COST || ult_active) return;
+
+    ammo_count -= ULT_AMMO_COST;
+    ult_active = true;
+    ult_x = 1;
+    ult_last_step_ms = ms_tick;
+    ult_led_blink_on = false;
+    ult_enc_detents = 0;
+
+    Update_Ammo_Matrix(ammo_count);
+    Sound_Play(SFX_ULTIMATE);
+
+    // 清除 x=1 整排子彈並立即繪製衝擊波
+    for (uint8_t y = 0; y < 5; y++) {
+        bullet_grid[1][y] = 0;
+        LCD_Draw_Cell_Background(1, y);
+    }
+    LCD_Draw_Shockwave(1);
+}
+
+/* 主迴圈輪詢編碼器累積格數：左或右轉達 3 格以上即發動大招 */
+void Handle_Rotary_Encoder(void) {
+    __disable_irq();
+    int8_t delta = enc_detent_delta;
+    enc_detent_delta = 0;
+    __enable_irq();
+
+    // 僅在遊戲進行中、子彈 >= 4 且無大招飛行時累計旋轉格數
+    if (game_state != STATE_PLAYING || ammo_count < ULT_AMMO_COST || ult_active) {
+        ult_enc_detents = 0;
+        return;
+    }
+
+    if (delta != 0) {
+        ult_enc_detents += delta;
+        ult_enc_last_move_ms = ms_tick;
+
+        if (ult_enc_detents >= ULT_TRIGGER_DETENTS || ult_enc_detents <= -ULT_TRIGGER_DETENTS) {
+            ult_enc_detents = 0;
+            Trigger_Ultimate();
+        }
+    } else if (ult_enc_detents != 0 && (ms_tick - ult_enc_last_move_ms >= ULT_ENC_TIMEOUT_MS)) {
+        // 超過 1 秒未繼續轉動則歸零，防止零星誤觸長期累積
+        ult_enc_detents = 0;
+    }
+}
+
+/* 推進藍色衝擊波 (每 0.2 秒一格，擊中 x=6 敵機後清彈、破壞敵機並判定勝利) */
+void Update_Ultimate(void) {
+    if (game_state != STATE_PLAYING || !ult_active) return;
+
+    if (ms_tick - ult_last_step_ms >= ULT_STEP_MS) {
+        ult_last_step_ms = ms_tick;
+
+        // 恢復衝擊波離開的該排棋盤格背景（以及可能殘留的子彈）
+        for (uint8_t y = 0; y < 5; y++) {
+            LCD_Draw_Cell_Background(ult_x, y);
+            if (bullet_grid[ult_x][y] == 1) {
+                LCD_Draw_Enemy_Bullet(ult_x, y);
+            } else if (bullet_grid[ult_x][y] == 2) {
+                LCD_Draw_Player_Bullet(ult_x, y);
+            }
+        }
+
+        ult_x++;
+
+        if (ult_x < 6) {
+            // 推進至下一格 (x = 2 ~ 5)，順勢清除該排子彈並繪製衝擊波
+            for (uint8_t y = 0; y < 5; y++) {
+                bullet_grid[ult_x][y] = 0;
+                LCD_Draw_Cell_Background(ult_x, y);
+            }
+            LCD_Draw_Shockwave(ult_x);
+        } else {
+            // 擊中敵機 (x = 6)：衝擊波消失、清除全屏子彈並破壞敵機
+            ult_active = false;
+
+            for (uint8_t x = 0; x < 7; x++) {
+                for (uint8_t y = 0; y < 5; y++) {
+                    bullet_grid[x][y] = 0;
+                }
+            }
+            LCD_Render_Grid();
+
+            if (enemy_damage < ENEMY_MAX_HITS) {
+                enemy_damage++;
+            }
+            LCD_Draw_Enemy_Area();
+
+            // 若大招結束後仍有 >= 4 顆子彈，恢復點矩陣左右兩排閃爍提示
+            if (enemy_damage >= ENEMY_MAX_HITS) {
+                game_state = STATE_VICTORY;
+                seg_blink_on = true;
+                ult_led_blink_on = false;
+                tick_last_500ms = ms_tick;
+                Update_Score_Display(survival_score);
+                Update_Ammo_Matrix(ammo_count);
+                Draw_Victory_Screen();
+                Sound_Play(SFX_VICTORY);
+            } else if (ammo_count >= ULT_AMMO_COST) {
+                ult_led_blink_on = true;
+                ult_led_last_blink_ms = ms_tick;
+                Update_Ammo_Matrix(ammo_count);
             }
         }
     }
@@ -521,17 +859,26 @@ void Handle_Buttons(void) {
 
         /* === 處理 SW1 (開始/暫停/重置) === */
         if (last_sw1_state == GPIO_PIN_SET && curr_sw1_state == GPIO_PIN_RESET) {
-            if (game_state == STATE_READY || game_state == STATE_GAMEOVER) {
+            if (game_state == STATE_READY || game_state == STATE_GAMEOVER || game_state == STATE_VICTORY) {
                 srand(ms_tick);
                 Sound_Play(SFX_NONE);
                 Game_Reset();
                 game_state = STATE_PLAYING;
             } else if (game_state == STATE_PLAYING) {
                 game_state = STATE_PAUSED;
+                ult_led_blink_on = false;
+                Update_Ammo_Matrix(ammo_count);
                 Draw_Pause_Screen();
             } else if (game_state == STATE_PAUSED) {
-                tick_last_500ms = ms_tick; // 重置節拍基準，避免解除暫停瞬間子彈跳格
+                tick_last_500ms = ms_tick;       // 重置節拍基準，避免解除暫停瞬間子彈跳格
+                ult_last_step_ms = ms_tick;      // 避免衝擊波於解除暫停瞬間跳格
+                ult_led_last_blink_ms = ms_tick;
+                ult_enc_detents = 0;
                 game_state = STATE_PLAYING;
+                if (ammo_count >= ULT_AMMO_COST && !ult_active) {
+                    ult_led_blink_on = true;
+                    Update_Ammo_Matrix(ammo_count);
+                }
                 LCD_Render_Grid();
             }
         }
@@ -566,7 +913,7 @@ void Handle_Buttons(void) {
         /* === 處理旋轉編碼器按鍵 SW5 / PB7 (發射我方子彈) === */
         if (game_state == STATE_PLAYING) {
             if (last_sw5_state == GPIO_PIN_SET && curr_sw5_state == GPIO_PIN_RESET) {
-            	if (ammo_count > 0 && bullet_grid[1][player_y] != 2) {
+            	if (ammo_count > 0 && bullet_grid[1][player_y] != 2 && !(ult_active && ult_x == 1)) {
                     ammo_count--;
                     Update_Ammo_Matrix(ammo_count);
                     Sound_Play(SFX_SHOOT);
@@ -592,8 +939,8 @@ void Handle_Buttons(void) {
 
 /* 七段顯示器更新數值函式 (支援前綴 0 遮沒) */
 void Update_Score_Display(uint16_t score) {
-    if (game_state == STATE_GAMEOVER && !seg_blink_on) {
-        // 遊戲結束閃爍時，關閉所有數字
+    if ((game_state == STATE_GAMEOVER || game_state == STATE_VICTORY) && !seg_blink_on) {
+        // 遊戲結束或勝利閃爍時，關閉所有數字
         seg7_data[0] = 10; seg7_data[1] = 10; seg7_data[2] = 10; seg7_data[3] = 10;
         return;
     }
@@ -654,8 +1001,9 @@ void Display_Output(void) {
 /* TIM6 中斷回呼函式 (每 1ms 觸發) */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
     if (htim->Instance == TIM6) {
-        Display_Output(); // 負責刷新點矩陣與七段顯示器
-        ms_tick++;        // 遊戲計時器遞增
+        Display_Output();   // 負責刷新點矩陣與七段顯示器
+        Encoder_Read_ISR(); // 1ms 取樣旋轉編碼器 PB14/PB15 正交訊號
+        ms_tick++;          // 遊戲計時器遞增
     }
 }
 /* USER CODE END 0 */
@@ -702,6 +1050,9 @@ int main(void)
     Update_Score_Display(0);
     Update_Ammo_Matrix(0);
 
+    /* 初始化旋轉編碼器初始狀態，避免首次中斷誤判 */
+    Encoder_Init();
+
     // 啟動蜂鳴器 PWM 與 TIM6 中斷
     HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
     HAL_TIM_Base_Start_IT(&htim6);
@@ -710,6 +1061,8 @@ int main(void)
     Sound_Play(SFX_BOOT);
 
     tick_last_500ms = ms_tick;
+    ult_last_step_ms = ms_tick;
+    ult_led_last_blink_ms = ms_tick;
 
   /* USER CODE END 2 */
 
@@ -719,6 +1072,21 @@ int main(void)
     {
         /* --- 非阻塞式音效推進 --- */
         Sound_Update();
+
+        /* --- 旋轉編碼器偵測與大招觸發 --- */
+        Handle_Rotary_Encoder();
+
+        /* --- 藍色衝擊波推進 (每 0.2 秒一格) --- */
+        Update_Ultimate();
+
+        /* --- 大招充能完成提示：點矩陣最外層左右兩排閃爍 (每 250ms) --- */
+        if (game_state == STATE_PLAYING && ammo_count >= ULT_AMMO_COST && !ult_active) {
+            if (ms_tick - ult_led_last_blink_ms >= ULT_LED_BLINK_MS) {
+                ult_led_last_blink_ms = ms_tick;
+                ult_led_blink_on = !ult_led_blink_on;
+                Update_Ammo_Matrix(ammo_count);
+            }
+        }
 
         /* --- 遊戲主邏輯 (每 500ms 觸發) --- */
         if (ms_tick - tick_last_500ms >= 500) {
@@ -740,6 +1108,10 @@ int main(void)
                         if (ammo_charge_sec >= 7) {
                             ammo_charge_sec = 0;
                             ammo_count++;
+                            if (ammo_count == ULT_AMMO_COST && !ult_active) {
+                                ult_led_blink_on = true;
+                                ult_led_last_blink_ms = ms_tick;
+                            }
                             Update_Ammo_Matrix(ammo_count);
                         }
                     } else {
@@ -759,7 +1131,7 @@ int main(void)
                 LCD_Render_Grid();
                 Check_Collision();
 
-            } else if (game_state == STATE_GAMEOVER) {
+            } else if (game_state == STATE_GAMEOVER || game_state == STATE_VICTORY) {
                 seg_blink_on = !seg_blink_on; // 切換閃爍狀態
                 Update_Score_Display(survival_score);
             }
@@ -983,8 +1355,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB3 PB4 PB6 PB7 */
-  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7;
+  /*Configure GPIO pins : PB3 PB4 PB6 PB7 PB14 PB15 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7
+                          |GPIO_PIN_14|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
