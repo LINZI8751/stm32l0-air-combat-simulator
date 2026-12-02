@@ -31,7 +31,7 @@
   * - 優化: 移除 Game_Reset() 多餘全黑清除以消除重置閃爍、修復解除暫停瞬間跳格，並減少七段顯示器重複除法運算。
   *
   * v3.0 (攻防系統與點矩陣彈夾實作)
-  * - 新增: 8x8 點矩陣彈夾系統，每存活 8 秒累積 1 顆子彈（由下至上點亮中間四排，上限 8 顆）。
+  * - 新增: 8x8 點矩陣彈夾系統，每存活 7 秒累積 1 顆子彈（由下至上點亮中間四排，上限 8 顆）。
   * - 新增: 旋轉編碼器按鍵 (SW5 / PB7) 發射我方能量彈（生成於 x=1，每 0.5 秒向右推進 x+1）並播放射擊音效。
   * - 新增: 雙向子彈防穿模抵消機制（相鄰與相向子彈皆可精準互相抵消，並正確清除越出 x=0 邊界之舊子彈）。
   * - 新增: 30 秒後難度升級（存活 > 30 秒時，敵方每波固定生成 2~5 顆子彈，需善用庫存子彈抵消全滿彈幕）。
@@ -251,8 +251,8 @@ void LCD_Draw_Enemy(uint8_t gx, uint8_t gy) {
     // 1. 敵機厚重機翼（紅色）
     ST7735_FillRectangleFast(px + 8, py + 11, 15, 2 * CELL_H + 4, ST7735_RED);
     // 2. 朝左雙炮管（紅色）
-    ST7735_FillRectangleFast(px - 1, py + CELL_H, 9, 6, ST7735_RED);
-    ST7735_FillRectangleFast(px - 1, py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
+    ST7735_FillRectangleFast(px , py + CELL_H, 9, 6, ST7735_RED);
+    ST7735_FillRectangleFast(px , py + 2 * CELL_H - 5, 9, 6, ST7735_RED);
 
     ST7735_FillRectangleFast(px + 2, py + CELL_H - 9, 9, 4, ST7735_RED);
     ST7735_FillRectangleFast(px + 2, py + 2 * CELL_H + 5, 9, 4, ST7735_RED);
@@ -566,7 +566,7 @@ void Handle_Buttons(void) {
         /* === 處理旋轉編碼器按鍵 SW5 / PB7 (發射我方子彈) === */
         if (game_state == STATE_PLAYING) {
             if (last_sw5_state == GPIO_PIN_SET && curr_sw5_state == GPIO_PIN_RESET) {
-                if (ammo_count > 0) {
+            	if (ammo_count > 0 && bullet_grid[1][player_y] != 2) {
                     ammo_count--;
                     Update_Ammo_Matrix(ammo_count);
                     Sound_Play(SFX_SHOOT);
@@ -734,10 +734,10 @@ int main(void)
                     if (survival_score < 9999) survival_score++;
                     Update_Score_Display(survival_score);
 
-                    // 每 8 秒儲存一顆子彈（上限 8 顆）
+                    // 每 7 秒儲存一顆子彈（上限 8 顆）
                     if (ammo_count < 8) {
                         ammo_charge_sec++;
-                        if (ammo_charge_sec >= 8) {
+                        if (ammo_charge_sec >= 7) {
                             ammo_charge_sec = 0;
                             ammo_count++;
                             Update_Ammo_Matrix(ammo_count);
