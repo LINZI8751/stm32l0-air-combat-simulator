@@ -48,6 +48,10 @@
   * - 調整: 大招充能門檻與消耗子彈由 4 顆下調為 3 顆 (ULT_AMMO_COST = 3)，並將點矩陣閃爍週期微調為 500ms。
   * - 新增: 全滿彈幕防鎖死機制，存活超過 30 秒後敵方 5 顆全滿子彈最多連續出現 2 排，不會連續出現第 3 排。
   * - 優化: 將 Game Over 音效替換為經典 Super Mario Bros.「馬力歐死掉 (Player Down)」旋律並調高八度以適配無源蜂鳴器。
+  *
+  * v4.2 (指撥開關金手指連發大招系統)
+  * - 新增: PB12 / PB11 / PB10 三位指撥開關輸入與非阻塞式去彈跳狀態機。
+  * - 新增: 遊戲進行中依指定順序 (1 → 2 → 3) 依序上撥指撥開關後，立即自動連續發射 3 發大招衝擊波（免消耗子彈）。
   ******************************************************************************
   */
 /* USER CODE END Header */
@@ -104,6 +108,23 @@ typedef enum {
 #define ULT_ENC_TIMEOUT_MS    1000 // 超過 1 秒未繼續轉動則重置累計格數
 #define ENEMY_MAX_HITS        3    // 敵機承受 3 次大招後完全擊毀
 
+/* --- 金手指指撥開關 (SW4: 1=PB12, 2=PB11, 3=PB10，上撥為 HIGH) --- */
+#define DIP_SW_PORT           GPIOB
+#define DIP_SW1_PIN           GPIO_PIN_12 // 指撥開關 1 -> PB12
+#define DIP_SW2_PIN           GPIO_PIN_11 // 指撥開關 2 -> PB11
+#define DIP_SW3_PIN           GPIO_PIN_10 // 指撥開關 3 -> PB10
+#define DIP_SAMPLE_MS         10          // 每 10ms 取樣一次指撥開關電位
+#define DIP_DEBOUNCE_SAMPLES  3           // 連續 3 次相同 (30ms) 視為穩定狀態
+#define CHEAT_ULT_BURST_COUNT 3           // 金手指觸發自動連發 3 發大招
+#define CHEAT_ULT_INTERVAL_MS 200         // 連發大招之間的短暫間隔 (ms)
+
+typedef enum {
+    CHEAT_WAIT_ALL_OFF = 0, // 等待 1~3 全部下撥歸零（初始非全關、順序錯誤或已觸發後鎖定）
+    CHEAT_ARMED,            // 全部下撥 (000)，等待上撥 1
+    CHEAT_STEP1,            // 已上撥 1 (001)，等待上撥 2
+    CHEAT_STEP2             // 已上撥 1 → 2 (011)，等待上撥 3
+} CheatDipState;
+
 /* --- 全域變數 --- */
 volatile GameState game_state = STATE_READY;
 
@@ -123,6 +144,15 @@ uint32_t ult_last_step_ms = 0;    // 衝擊波上次移動的時間基準
 uint8_t enemy_damage = 0;         // 敵機受損次數 (0=完好, 1=輕損, 2=重損, 3=擊毀)
 bool ult_led_blink_on = false;    // 點矩陣最外層左右兩排閃爍狀態
 uint32_t ult_led_last_blink_ms = 0;
+
+/* 金手指指撥開關與連發大招狀態變數 */
+CheatDipState cheat_dip_state = CHEAT_WAIT_ALL_OFF;
+uint8_t  dip_sample_prev = 0;
+uint8_t  dip_stable_mask = 0;
+uint8_t  dip_stable_cnt = 0;
+uint32_t dip_last_sample_ms = 0;
+uint8_t  cheat_ult_remaining = 0; // 金手指尚未發射的連發大招剩餘發數
+uint32_t cheat_ult_next_ms = 0;   // 下一發金手指大招發射基準時間
 
 /* 旋轉編碼器正交解碼變數 (PB14 / PB15) */
 static uint8_t enc_prev_state = 0x03;
@@ -276,8 +306,11 @@ void Sound_Play(SoundID_t sfx_id);
 void Sound_Update(void);
 void Encoder_Init(void);
 void Handle_Rotary_Encoder(void);
+void Launch_Ultimate(bool consume_ammo);
 void Trigger_Ultimate(void);
 void Update_Ultimate(void);
+void Cheat_DIP_Init(void);
+void Handle_Cheat_DIP(void);
 void LCD_Draw_Shockwave(uint8_t gx);
 void LCD_Draw_Enemy_Area(void);
 void Draw_Victory_Screen(void);
@@ -326,7 +359,7 @@ void Update_Ammo_Matrix(uint8_t ammo) {
 
     // 最外層左右兩排 (col=7 為最左排、col=0 為最右排)：子彈 >= 3 顆且未在釋放大招時閃爍提示
     uint8_t side_pattern = 0x00;
-    if (game_state == STATE_PLAYING && ammo >= ULT_AMMO_COST && !ult_active && ult_led_blink_on) {
+    if (game_state == STATE_PLAYING && ammo >= ULT_AMMO_COST && !ult_active && cheat_ult_remaining == 0 && ult_led_blink_on) {
         side_pattern = 0xFF;
     }
     dot_matrix_data[0] = side_pattern;
@@ -505,6 +538,7 @@ void Game_Reset(void) {
     ult_x = 1;
     ult_led_blink_on = false;
     ult_enc_detents = 0;
+    cheat_ult_remaining = 0;
     tick_500ms_count = 0;
     seg_blink_on = true;
 
@@ -517,6 +551,8 @@ void Game_Reset(void) {
     ult_last_step_ms = ms_tick;
     ult_led_last_blink_ms = ms_tick;
     ult_enc_last_move_ms = ms_tick;
+    cheat_ult_next_ms = ms_tick;
+    Cheat_DIP_Init();
 
     Update_Score_Display(survival_score);
     Update_Ammo_Matrix(ammo_count);
@@ -677,6 +713,7 @@ void Check_Collision(void) {
     if (bullet_grid[0][player_y] == 1) {
         game_state = STATE_GAMEOVER;
         ult_active = false;
+        cheat_ult_remaining = 0;
         ult_led_blink_on = false;
         seg_blink_on = true;
         Update_Score_Display(survival_score);
@@ -758,11 +795,14 @@ static void Encoder_Read_ISR(void) {
     }
 }
 
-/* 觸發大招：固定扣除 3 顆子彈、播放高頻音效並於 x=1 生成藍色衝擊波 */
-void Trigger_Ultimate(void) {
-    if (ammo_count < ULT_AMMO_COST || ult_active) return;
+/* 實際發射大招衝擊波：可選擇是否消耗子彈（一般操作扣 3 顆、金手指免消耗） */
+void Launch_Ultimate(bool consume_ammo) {
+    if (ult_active) return;
+    if (consume_ammo) {
+        if (ammo_count < ULT_AMMO_COST) return;
+        ammo_count -= ULT_AMMO_COST;
+    }
 
-    ammo_count -= ULT_AMMO_COST;
     ult_active = true;
     ult_x = 1;
     ult_last_step_ms = ms_tick;
@@ -780,6 +820,101 @@ void Trigger_Ultimate(void) {
     LCD_Draw_Shockwave(1);
 }
 
+/* 觸發大招：固定扣除 3 顆子彈、播放高頻音效並於 x=1 生成藍色衝擊波 */
+void Trigger_Ultimate(void) {
+    Launch_Ultimate(true);
+}
+
+/* 讀取三位指撥開關原始電位 (bit0=SW1/PB12, bit1=SW2/PB11, bit2=SW3/PB10，上撥為 1) */
+static uint8_t DIP_Read_Raw_Mask(void) {
+    uint8_t mask = 0;
+    if (HAL_GPIO_ReadPin(DIP_SW_PORT, DIP_SW1_PIN) == GPIO_PIN_SET) mask |= 0x01;
+    if (HAL_GPIO_ReadPin(DIP_SW_PORT, DIP_SW2_PIN) == GPIO_PIN_SET) mask |= 0x02;
+    if (HAL_GPIO_ReadPin(DIP_SW_PORT, DIP_SW3_PIN) == GPIO_PIN_SET) mask |= 0x04;
+    return mask;
+}
+
+/* 初始化金手指指撥開關狀態：僅當全部下撥 (000) 時才進入待機就緒，避免開機或重開誤觸 */
+void Cheat_DIP_Init(void) {
+    uint8_t raw_mask = DIP_Read_Raw_Mask();
+    dip_sample_prev = raw_mask;
+    dip_stable_mask = raw_mask;
+    dip_stable_cnt = DIP_DEBOUNCE_SAMPLES;
+    dip_last_sample_ms = ms_tick;
+    cheat_dip_state = (raw_mask == 0x00) ? CHEAT_ARMED : CHEAT_WAIT_ALL_OFF;
+}
+
+/* 非阻塞式指撥開關金手指偵測：遊戲中依序上撥 1 → 2 → 3 (000→001→011→111) 自動連發 3 發大招 */
+void Handle_Cheat_DIP(void) {
+    if (ms_tick - dip_last_sample_ms < DIP_SAMPLE_MS) {
+        return;
+    }
+    dip_last_sample_ms = ms_tick;
+
+    uint8_t raw_mask = DIP_Read_Raw_Mask();
+    if (raw_mask == dip_sample_prev) {
+        if (dip_stable_cnt < DIP_DEBOUNCE_SAMPLES) {
+            dip_stable_cnt++;
+        }
+        if (dip_stable_cnt >= DIP_DEBOUNCE_SAMPLES) {
+            dip_stable_mask = raw_mask;
+        }
+    } else {
+        dip_sample_prev = raw_mask;
+        dip_stable_cnt = 1;
+        return;
+    }
+
+    // 非遊戲進行中不觸發金手指，並依目前開關位置同步待歸零狀態
+    if (game_state != STATE_PLAYING) {
+        cheat_dip_state = (dip_stable_mask == 0x00) ? CHEAT_ARMED : CHEAT_WAIT_ALL_OFF;
+        return;
+    }
+
+    switch (cheat_dip_state) {
+        case CHEAT_WAIT_ALL_OFF:
+            if (dip_stable_mask == 0x00) {
+                cheat_dip_state = CHEAT_ARMED;
+            }
+            break;
+
+        case CHEAT_ARMED:
+            if (dip_stable_mask == 0x01) {
+                cheat_dip_state = CHEAT_STEP1;
+            } else if (dip_stable_mask != 0x00) {
+                cheat_dip_state = CHEAT_WAIT_ALL_OFF;
+            }
+            break;
+
+        case CHEAT_STEP1:
+            if (dip_stable_mask == 0x03) {
+                cheat_dip_state = CHEAT_STEP2;
+            } else if (dip_stable_mask == 0x00) {
+                cheat_dip_state = CHEAT_ARMED;
+            } else if (dip_stable_mask != 0x01) {
+                cheat_dip_state = CHEAT_WAIT_ALL_OFF;
+            }
+            break;
+
+        case CHEAT_STEP2:
+            if (dip_stable_mask == 0x07) {
+                // 完成 1 → 2 → 3 上撥順序：立即連發 3 發大招（須全部下撥歸零才可再次觸發）
+                cheat_dip_state = CHEAT_WAIT_ALL_OFF;
+                if (!ult_active) {
+                    cheat_ult_remaining = CHEAT_ULT_BURST_COUNT - 1;
+                    Launch_Ultimate(false);
+                } else {
+                    cheat_ult_remaining = CHEAT_ULT_BURST_COUNT;
+                }
+            } else if (dip_stable_mask == 0x00) {
+                cheat_dip_state = CHEAT_ARMED;
+            } else if (dip_stable_mask != 0x03) {
+                cheat_dip_state = CHEAT_WAIT_ALL_OFF;
+            }
+            break;
+    }
+}
+
 /* 主迴圈輪詢編碼器累積格數：左或右轉達 2 格以上即發動大招 */
 void Handle_Rotary_Encoder(void) {
     __disable_irq();
@@ -787,8 +922,8 @@ void Handle_Rotary_Encoder(void) {
     enc_detent_delta = 0;
     __enable_irq();
 
-    // 僅在遊戲進行中、子彈 >= 3 且無大招飛行時累計旋轉格數
-    if (game_state != STATE_PLAYING || ammo_count < ULT_AMMO_COST || ult_active) {
+    // 僅在遊戲進行中、子彈 >= 3 且無大招飛行/金手指連發時累計旋轉格數
+    if (game_state != STATE_PLAYING || ammo_count < ULT_AMMO_COST || ult_active || cheat_ult_remaining > 0) {
         ult_enc_detents = 0;
         return;
     }
@@ -807,9 +942,17 @@ void Handle_Rotary_Encoder(void) {
     }
 }
 
-/* 推進藍色衝擊波 (每 0.2 秒一格，擊中 x=6 敵機後清彈、破壞敵機並判定勝利) */
+/* 推進藍色衝擊波 (每 0.2 秒一格，擊中 x=6 敵機後清彈、破壞敵機並判定勝利；支援金手指自動連發) */
 void Update_Ultimate(void) {
-    if (game_state != STATE_PLAYING || !ult_active) return;
+    if (game_state != STATE_PLAYING) return;
+
+    if (!ult_active) {
+        if (cheat_ult_remaining > 0 && (ms_tick - cheat_ult_next_ms >= CHEAT_ULT_INTERVAL_MS)) {
+            cheat_ult_remaining--;
+            Launch_Ultimate(false);
+        }
+        return;
+    }
 
     if (ms_tick - ult_last_step_ms >= ULT_STEP_MS) {
         ult_last_step_ms = ms_tick;
@@ -849,8 +992,9 @@ void Update_Ultimate(void) {
             }
             LCD_Draw_Enemy_Area();
 
-            // 若大招結束後仍有 >= 3 顆子彈，恢復點矩陣左右兩排閃爍提示
+            // 判定是否已擊毀敵機，否則接續金手指連發或恢復點矩陣大招提示
             if (enemy_damage >= ENEMY_MAX_HITS) {
+                cheat_ult_remaining = 0;
                 game_state = STATE_VICTORY;
                 seg_blink_on = true;
                 ult_led_blink_on = false;
@@ -859,6 +1003,8 @@ void Update_Ultimate(void) {
                 Update_Ammo_Matrix(ammo_count);
                 Draw_Victory_Screen();
                 Sound_Play(SFX_VICTORY);
+            } else if (cheat_ult_remaining > 0) {
+                cheat_ult_next_ms = ms_tick;
             } else if (ammo_count >= ULT_AMMO_COST) {
                 ult_led_blink_on = true;
                 ult_led_last_blink_ms = ms_tick;
@@ -903,9 +1049,10 @@ void Handle_Buttons(void) {
                 tick_last_500ms = ms_tick;       // 重置節拍基準，避免解除暫停瞬間子彈跳格
                 ult_last_step_ms = ms_tick;      // 避免衝擊波於解除暫停瞬間跳格
                 ult_led_last_blink_ms = ms_tick;
+                cheat_ult_next_ms = ms_tick;
                 ult_enc_detents = 0;
                 game_state = STATE_PLAYING;
-                if (ammo_count >= ULT_AMMO_COST && !ult_active) {
+                if (ammo_count >= ULT_AMMO_COST && !ult_active && cheat_ult_remaining == 0) {
                     ult_led_blink_on = true;
                     Update_Ammo_Matrix(ammo_count);
                 }
@@ -1080,8 +1227,9 @@ int main(void)
     Update_Score_Display(0);
     Update_Ammo_Matrix(0);
 
-    /* 初始化旋轉編碼器初始狀態，避免首次中斷誤判 */
+    /* 初始化旋轉編碼器與金手指指撥開關初始狀態，避免首次中斷或開機誤判 */
     Encoder_Init();
+    Cheat_DIP_Init();
 
     // 啟動蜂鳴器 PWM 與 TIM6 中斷
     HAL_TIM_PWM_Start(&htim21, TIM_CHANNEL_1);
@@ -1103,6 +1251,9 @@ int main(void)
         /* --- 非阻塞式音效推進 --- */
         Sound_Update();
 
+        /* --- 金手指指撥開關 (1 → 2 → 3) 順序偵測 --- */
+        Handle_Cheat_DIP();
+
         /* --- 旋轉編碼器偵測與大招觸發 --- */
         Handle_Rotary_Encoder();
 
@@ -1110,7 +1261,7 @@ int main(void)
         Update_Ultimate();
 
         /* --- 大招充能完成提示：點矩陣最外層左右兩排閃爍 (每 500ms) --- */
-        if (game_state == STATE_PLAYING && ammo_count >= ULT_AMMO_COST && !ult_active) {
+        if (game_state == STATE_PLAYING && ammo_count >= ULT_AMMO_COST && !ult_active && cheat_ult_remaining == 0) {
             if (ms_tick - ult_led_last_blink_ms >= ULT_LED_BLINK_MS) {
                 ult_led_last_blink_ms = ms_tick;
                 ult_led_blink_on = !ult_led_blink_on;
@@ -1138,7 +1289,7 @@ int main(void)
                         if (ammo_charge_sec >= 7) {
                             ammo_charge_sec = 0;
                             ammo_count++;
-                            if (ammo_count == ULT_AMMO_COST && !ult_active) {
+                            if (ammo_count == ULT_AMMO_COST && !ult_active && cheat_ult_remaining == 0) {
                                 ult_led_blink_on = true;
                                 ult_led_last_blink_ms = ms_tick;
                             }
@@ -1385,8 +1536,9 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : PB3 PB4 PB6 PB7 PB14 PB15 */
+  /*Configure GPIO pins : PB3 PB4 PB6 PB7 PB10 PB11 PB12 PB14 PB15 */
   GPIO_InitStruct.Pin = GPIO_PIN_3|GPIO_PIN_4|GPIO_PIN_6|GPIO_PIN_7
+                          |GPIO_PIN_10|GPIO_PIN_11|GPIO_PIN_12
                           |GPIO_PIN_14|GPIO_PIN_15;
   GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
